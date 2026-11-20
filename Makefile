@@ -22,9 +22,10 @@ data:
 demo:
 	$(PY) -m demo.run_demo
 
-# Same, but keeps the control room up afterwards (Ctrl-C to stop). Add MANUAL=1 to decide in the UI.
+# Same, but keeps the control room up afterwards (Ctrl-C to stop). MANUAL=1: decide in the UI.
+# PACE=1: scripted operator waits 1s per approval (good for a screen recording, about 2 minutes).
 demo-live:
-	$(PY) -m demo.run_demo --keep-alive $(if $(MANUAL),--manual,)
+	$(PY) -m demo.run_demo --keep-alive $(if $(MANUAL),--manual,) $(if $(PACE),--pace $(PACE),)
 
 # Re-score the last run against the ground truth and rewrite docs/BENCHMARKS.md.
 bench:

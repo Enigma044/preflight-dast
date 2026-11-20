@@ -56,12 +56,12 @@ def wait_up(url: str, seconds: float = 20) -> None:
     raise SystemExit(f"{url} did not come up")
 
 
-def operator(out: Path, stop: threading.Event, counts: dict) -> None:
+def operator(out: Path, stop: threading.Event, counts: dict, pace: float = 0.0) -> None:
     """Stand-in for the human: confirms the invariants once, approves reserved actions."""
     book, queue, confirmed = Rulebook(out / "rulebook.json"), ApprovalQueue(out / "approvals.json"), False
     while not stop.is_set():
         if not confirmed and book.awaiting_confirmation():
-            time.sleep(2)  # let the UI show the proposals first
+            time.sleep(max(2.0, pace * 5))  # let the UI show the proposals first
             ids = book.confirm_invariants(OPERATOR)
             for low in book.low_confidence_queue():
                 book.confirm_low_confidence(low, OPERATOR)
@@ -70,6 +70,7 @@ def operator(out: Path, stop: threading.Event, counts: dict) -> None:
             confirmed = True
         for rec in queue.pending():
             try:
+                time.sleep(pace)  # slow mode: lets a viewer see each approval waiting
                 queue.approve(rec["id"], OPERATOR)
                 counts["approved"] += 1
             except (KeyError, PermissionError):
@@ -91,6 +92,8 @@ def main() -> int:
     ap.add_argument("--manual", action="store_true", help="no scripted operator; use the UI")
     ap.add_argument("--keep-alive", action="store_true", help="keep the UI up after the run")
     ap.add_argument("--ui-port", type=int, default=8001)
+    ap.add_argument("--pace", type=float, default=0.0,
+                    help="seconds the scripted operator waits before each approval (use ~1 for a video)")
     args = ap.parse_args()
 
     out = ROOT / "out"
@@ -116,9 +119,9 @@ def main() -> int:
         orch = build(ROOT / "demo" / "config.yaml")
         stop, counts = threading.Event(), {"approved": 0}
         if not args.manual:
-            threading.Thread(target=operator, args=(out, stop, counts), daemon=True).start()
+            threading.Thread(target=operator, args=(out, stop, counts, args.pace), daemon=True).start()
             say("operator", f"scripted stand-in for the human is '{OPERATOR}' (use --manual to decide yourself)")
-        threading.Thread(target=developer, args=(orch, 3), daemon=True).start()
+        threading.Thread(target=developer, args=(orch, 3 + args.pace * 4), daemon=True).start()
 
         t0 = time.time()
         result = orch.run()
