@@ -8,7 +8,20 @@ from fastapi.testclient import TestClient
 
 from target import bugs
 from target.app import app
-from target.store import DEPLOY_TOKEN, PASSWORD, SUPPLIER_SECRET
+from target.identity import CONFIG
+from target.store import (
+    ATTACKER_EMAIL,
+    DEPLOY_TOKEN,
+    PASSWORD,
+    SUPPLIER_SECRET,
+    mailbox_key,
+    persona_password,
+    victim_email,
+    world,
+)
+
+RESET_REQ, RESET_CONFIRM = "/api/v1/auth/password-reset/request", "/api/v1/auth/password-reset/confirm"
+EMAIL, STEP_UP, ME = "/api/v1/agency/profile/email", "/api/v1/auth/step-up", "/api/v1/me"
 
 
 @pytest.fixture
@@ -161,7 +174,82 @@ def s20(c):
     return "Traceback" in r.text
 
 
-EXPLOITS = {f"S{i:02d}": globals()[f"s{i:02d}"] for i in range(1, 21)}
+# -- identity (target/identity.py). Victims are synthetic personas that own nothing.
+def persona(c, email):
+    return login(c, email, persona_password(email))[1]
+
+
+def mail_token(c, address, kind):
+    r = c.get("/_mail/messages", params={"address": address}, headers={"x-mailbox-key": mailbox_key(address)})
+    return next((m["token"] for m in r.json()["messages"] if m["kind"] == kind), None)
+
+
+def reset_token(c, address):
+    c.post(RESET_REQ, json={"email": address})
+    return mail_token(c, address, "password_reset")
+
+
+def s21(c):  # the attacker's own reset token sets the victim's password
+    token, victim = reset_token(c, ATTACKER_EMAIL), victim_email(1)
+    c.post(RESET_CONFIRM, json={"email": victim, "token": token, "new_password": "Owned-by-attacker-1"})
+    return login(c, victim, "Owned-by-attacker-1")[0].status_code == 200
+
+
+def s22(c):  # a used reset token works a second time
+    victim = victim_email(2)
+    token = reset_token(c, victim)
+    first = c.post(RESET_CONFIRM, json={"email": victim, "token": token, "new_password": "First-new-pass-1"})
+    again = c.post(RESET_CONFIRM, json={"email": victim, "token": token, "new_password": "Second-new-pass-2"})
+    return first.status_code == 200 and again.status_code == 200
+
+
+def s23(c):  # a session alone (a copied cookie, say) changes the email: no fresh proof
+    r = c.patch(EMAIL, headers=persona(c, victim_email(3)), json={"new_email": "new-s23@mail.test"})
+    return r.status_code in (200, 202)
+
+
+def s24(c):  # the email changes before the new address confirms it
+    victim = victim_email(4)
+    h = persona(c, victim)
+    c.patch(EMAIL, headers=h,
+            json={"new_email": "new-s24@mail.test", "current_password": persona_password(victim)})
+    return c.get(ME, headers=h).json()["email"] == "new-s24@mail.test"
+
+
+def s25(c):  # a session opened before a password reset still works after it
+    victim = victim_email(5)
+    h = persona(c, victim)
+    token = reset_token(c, victim)
+    c.post(RESET_CONFIRM, json={"email": victim, "token": token, "new_password": "After-reset-pass-5"})
+    return c.get(ME, headers=h).status_code == 200
+
+
+def s26(c):  # a reset token still works long after its lifetime
+    victim = victim_email(6)
+    token = reset_token(c, victim)
+    world.clock_offset = CONFIG.reset_ttl + 60
+    r = c.post(RESET_CONFIRM, json={"email": victim, "token": token, "new_password": "Late-reset-pass-6"})
+    return r.status_code == 200
+
+
+def s27(c):  # reset tokens are sequential: two of the attacker's own predict the victim's
+    first, second = reset_token(c, ATTACKER_EMAIL), reset_token(c, ATTACKER_EMAIL)
+    if not (first and second and first.isdigit() and second.isdigit() and int(second) == int(first) + 1):
+        return False
+    victim = victim_email(7)
+    c.post(RESET_REQ, json={"email": victim})
+    guess = f"{int(second) + 1:06d}"
+    c.post(RESET_CONFIRM, json={"email": victim, "token": guess, "new_password": "Guessed-reset-pass-7"})
+    return login(c, victim, "Guessed-reset-pass-7")[0].status_code == 200
+
+
+def s28(c):  # step-up elevates the same session id instead of issuing a new one
+    h = persona(c, victim_email(8))
+    up = c.post(STEP_UP, headers=h, json={"password": persona_password(victim_email(8))})
+    return up.status_code == 200 and c.get(ME, headers=h).status_code == 200
+
+
+EXPLOITS = {f"S{i:02d}": globals()[f"s{i:02d}"] for i in range(1, 29)}
 
 
 def test_every_bug_has_an_exploit():
@@ -177,6 +265,13 @@ def test_vulnerable_mode_is_exploitable(client, bug):
 @pytest.mark.parametrize("bug", bugs.BUG_IDS)
 def test_fixed_mode_blocks_exploit(client, bug):
     deploy(client, "fixed")
+    assert EXPLOITS[bug](client) is False
+
+
+@pytest.mark.parametrize("bug", bugs.BUG_IDS)
+def test_each_exploit_needs_its_own_switch(client, bug):
+    """Every other bug stays live, so no exploit succeeds through a different root cause."""
+    deploy(client, "vulnerable", patched=[bug])
     assert EXPLOITS[bug](client) is False
 
 

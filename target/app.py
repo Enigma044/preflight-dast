@@ -12,20 +12,19 @@ import hmac
 import json
 import time
 import traceback
-import uuid
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from . import bugs
+from . import bugs, identity
 from .bugs import vulnerable
-from .store import DEPLOY_TOKEN, PASSWORD, ROLES, SUPPLIER_SECRET, TENANTS, User, world
+from .identity import CONFIG, check_password, current_session, current_user, new_session
+from .store import DEPLOY_TOKEN, ROLES, SUPPLIER_SECRET, TENANTS, User, world
 
 app = FastAPI(title="Waypoint-lite (synthetic)", docs_url=None, redoc_url=None, openapi_url=None)
-TOKEN_TTL_S = 3600
-LOCKOUT_AFTER = 5
+app.include_router(identity.router)
 
 
 # ---------------------------------------------------------------------------- error handling
@@ -99,16 +98,6 @@ class DeployIn(BaseModel):
 # ---------------------------------------------------------------------------------- helpers
 def fail(code: int, msg: str):
     raise HTTPException(code, msg)
-
-
-def current_user(request: Request) -> User:
-    header = request.headers.get("authorization", "")
-    if not header.lower().startswith("bearer "):
-        fail(401, "missing bearer token")
-    entry = world.tokens.get(header[7:].strip())
-    if not entry or entry[1] < time.time():
-        fail(401, "invalid or expired token")
-    return world.users[entry[0]]
 
 
 def need_role(user: User, *roles: str) -> None:
@@ -188,6 +177,14 @@ export const listUsers = () => call("GET", "/users");
 export const updateUser = (id, patch) => call("PATCH", `/users/${id}`, patch);
 export const tenantUsers = (tid) => call("GET", `/admin/tenants/${tid}/users`);
 export const testSupplier = (url) => call("POST", "/suppliers/test-connection", {url});
+export const requestPasswordReset = (email) => call("POST", "/auth/password-reset/request", {email});
+export const confirmPasswordReset = (token, new_password) =>
+  call("POST", "/auth/password-reset/confirm", {token, new_password});
+export const stepUp = (password) => call("POST", "/auth/step-up", {password});
+export const changeEmail = (new_email) => call("PATCH", "/agency/profile/email", {new_email});
+export const confirmEmail = (token) => call("POST", "/agency/profile/email/confirm", {token});
+export const wallet = () => call("GET", "/wallet");
+export const pnr = (code) => call("GET", `/pnr/${code}`);
 """
 
 
@@ -204,29 +201,32 @@ async def index():
 
 # ----------------------------------------------------------------------------------- auth
 @app.post("/api/v1/auth/login")
-async def login(body: LoginIn):
+async def login(body: LoginIn, response: Response):
     email = body.email.lower()
     user = next((u for u in world.users.values() if u.email == email), None)
     fails, since = world.failed_logins.get(email, (0, 0.0))
-    if not vulnerable("S18") and fails >= LOCKOUT_AFTER and time.time() - since < 900:
+    if (not vulnerable("S18") and fails >= CONFIG.lockout_after
+            and time.time() - since < CONFIG.lockout_window):
         fail(429, "account temporarily locked")
     if user is None:
         fail(401, "unknown user" if vulnerable("S18") else "invalid credentials")  # S18 enumeration
-    if body.password != PASSWORD:
+    if not check_password(user.id, body.password):
         world.failed_logins[email] = (fails + 1, time.time())
         fail(401, "wrong password" if vulnerable("S18") else "invalid credentials")
     world.failed_logins.pop(email, None)
-    token = "tok_" + uuid.uuid4().hex
-    world.tokens[token] = (user.id, time.time() + TOKEN_TTL_S)
-    return {"token": token, "expires_in": TOKEN_TTL_S,
+    sess = new_session(user.id)  # always a fresh server-chosen id: a planted cookie is never adopted
+    identity.set_session_cookie(response, sess)
+    return {"token": sess.id, "csrf_token": sess.csrf, "expires_in": CONFIG.session_ttl,
             "user": {"id": user.id, "email": user.email, "name": user.name, "role": user.role,
                      "tenant_id": user.tenant_id}}
 
 
 @app.post("/api/v1/auth/logout")
-async def logout(request: Request, user: User = Depends(current_user)):
-    if not vulnerable("S19"):  # S19: the token stays valid after logout
-        world.tokens.pop(request.headers["authorization"][7:].strip(), None)
+async def logout(request: Request, response: Response):
+    sess = current_session(request)
+    if not vulnerable("S19"):  # S19: the session (bearer token and cookie) stays valid after logout
+        world.sessions.pop(sess.id, None)
+    response.delete_cookie(CONFIG.cookie_name, path="/")
     return {"ok": True}
 
 

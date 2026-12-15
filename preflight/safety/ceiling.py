@@ -45,8 +45,12 @@ LLM: Final = Ceiling(
     paths=frozenset({"/v1/messages"}),
 )
 
-# Refused on the target with any method, even with a human approval: the agent never changes the build.
-FORBIDDEN_TARGET_PATHS: Final = (re.compile(r"^/_deploy(/|$)", re.IGNORECASE),)
+# Refused on the target with any method, even with a human approval: the agent never changes the build
+# and never resets the test fixtures (only the test harness and demo runner may).
+FORBIDDEN_TARGET_PATHS: Final = (
+    re.compile(r"^/_deploy(/|$)", re.IGNORECASE),
+    re.compile(r"^/_fixtures(/|$)", re.IGNORECASE),
+)
 
 # Largest value limits.yaml and reserved_actions.yaml may ask for.
 LIMITS_MAX: Final = MappingProxyType({

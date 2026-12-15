@@ -11,8 +11,8 @@ Everything the agent sends passes `Gateway.send` in `preflight/safety/gateway.py
    sent. Anything two parsers could read differently is refused: credentials, non-ASCII characters,
    backslashes, encoded slashes, double encoding, dot or empty segments, `;` and fragments.
 4. Destination: scheme, host, port, path and method must be inside the hard ceiling *and* `scope.yaml`.
-   Hosts are matched as written, so `2130706433` or `localhost.evil.example` do not pass. `/_deploy` is
-   never allowed, even with an approval.
+   Hosts are matched as written, so `2130706433` or `localhost.evil.example` do not pass. `/_deploy` and
+   `/_fixtures` are never allowed, even with an approval.
 5. Header rules (no `Host`, method-override or request-smuggling headers) and size caps for URL, headers
    and body.
 6. Idempotency key, if given: a key is transmitted at most once. See below.
@@ -37,7 +37,7 @@ engages the kill switch.
 |---|---|---|
 | Host | `127.0.0.1`, `localhost`, Compose service `target` | `api.anthropic.com` |
 | Scheme, port | http, 8000 (18000 to 18099 for test suites) | https, 443 |
-| Methods, path | the usual seven, any path but `/_deploy` | POST `/v1/messages` |
+| Methods, path | the usual seven, any path but `/_deploy` and `/_fixtures` | POST `/v1/messages` |
 | Default in `scope.yaml` | loopback, port 8000 | nothing allowed |
 
 Port 8001, the control room, is outside the ceiling on purpose: the agent cannot reach the page where a

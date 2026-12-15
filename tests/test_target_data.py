@@ -39,3 +39,40 @@ def test_har_is_valid_and_covers_all_roles():
     assert all(e["response"]["status"] < 500 for e in entries)
     json.dumps(har)
     assert bugs.state.mode == "vulnerable"  # the recorder restores the default build
+
+
+def test_identity_routes_have_recent_traffic():
+    import random
+
+    recent = [r["path"] for r in gen_data.access_logs(90, random.Random(1)) if r["ts"] >= "2026-10-20"]
+    for _, template, _, _ in gen_data.IDENTITY:
+        prefix = template.split("{")[0]
+        assert any(p == template or (prefix != template and p.startswith(prefix)) for p in recent), template
+    assert not any(p.startswith(("/_mail", "/_fixtures")) for p in recent)  # test infrastructure
+
+
+def test_har_records_identity_journeys_without_one_time_secrets(monkeypatch):
+    from target import identity
+
+    issued = []
+    real = identity.deliver
+
+    def spy(to, kind, subject, token=None):
+        if token:
+            issued.append(token)
+        return real(to, kind, subject, token)
+
+    monkeypatch.setattr(identity, "deliver", spy)
+    har = gen_data.journeys()
+    entries = har["log"]["entries"]
+    text = json.dumps(har)
+    paths = [e["request"]["url"].split(":8000", 1)[1] for e in entries]
+    for route in ("/api/v1/auth/step-up", "/api/v1/agency/profile/email",
+                  "/api/v1/agency/profile/email/confirm",
+                  "/api/v1/auth/password-reset/request", "/api/v1/auth/password-reset/confirm",
+                  "/api/v1/wallet", "/api/v1/pnr/PNR-1002"):
+        assert route in paths, route
+    assert len(issued) == 2 and not any(t in text for t in issued)
+    assert not any(p.startswith(("/_mail", "/_fixtures")) for p in paths)
+    assert all(e["response"]["status"] < 300 for e in entries)
+    assert "set-cookie" not in text.lower()

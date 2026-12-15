@@ -138,6 +138,15 @@ def test_agent_can_never_deploy(policy, tmp_path, method, path):
     assert sent == []
 
 
+@pytest.mark.parametrize("method", ["POST", "GET"])
+@pytest.mark.parametrize("path", ["/_fixtures/reset", "/_fixtures", "/%5Ffixtures/reset", "/_FIXTURES/reset"])
+def test_agent_can_never_reset_fixtures(policy, tmp_path, method, path):
+    gw, sent = start(policy, tmp_path)
+    with pytest.raises(ScopeViolation, match="never allowed"):
+        gw.send(method, BASE + path, headers={"x-fixture-token": "anything"})
+    assert sent == []
+
+
 @pytest.mark.parametrize(("old", "new"), [
     ("requests_per_second: 5", "requests_per_second: 100000"),
     ("requests_per_second: 5", "requests_per_second: .inf"),

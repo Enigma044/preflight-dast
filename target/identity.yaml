@@ -1,0 +1,29 @@
+# Identity policy for the synthetic target. Read by target/identity.py at import.
+# Everything here is fake: .test addresses only, no real mail, no real credentials.
+
+session:
+  ttl_seconds: 3600
+  cookie_name: wp_session
+  # The target serves plain http on loopback, where a Secure cookie would never be sent back.
+  cookie_secure: false
+  cookie_samesite: strict
+  csrf_header: x-csrf-token
+
+password:
+  min_length: 10
+  pbkdf2_iterations: 20000   # low on purpose: a synthetic target, hashed many times in tests
+
+password_reset:
+  token_ttl_seconds: 900
+
+email_change:
+  token_ttl_seconds: 1800
+  allowed_domain_suffix: .test   # the mail sink delivers nowhere else, in either mode
+
+step_up:
+  max_age_seconds: 300
+  required_for: [email_change]
+
+lockout:
+  after_failures: 5
+  window_seconds: 900
