@@ -221,7 +221,9 @@ class Orchestrator:
         while time.monotonic() < deadline:
             self.gw.killswitch.check()
             snap = watcher.poll(self.client)
-            if snap.changed_from(self.snapshot):
+            # A poll reads the version and the bundle separately, so a deploy landing in between gives a
+            # torn snapshot (old version, new bundle). Accept a change only when a second poll agrees.
+            if snap.changed_from(self.snapshot) and watcher.poll(self.client) == snap:
                 return snap
             time.sleep(self.cfg.poll_s)
         return None
