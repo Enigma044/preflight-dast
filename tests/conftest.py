@@ -1,9 +1,31 @@
 import shutil
+import socket
 from pathlib import Path
 
 import pytest
 
+from preflight.safety import ceiling, redaction
+
 SAFETY = Path(__file__).resolve().parent.parent / "preflight" / "safety"
+
+
+def free_port() -> int:
+    """A free port from the block the hard ceiling reserves for throwaway test targets."""
+    for port in ceiling.TEST_PORTS:
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("no free port in the reserved test block")
+
+
+@pytest.fixture(autouse=True)
+def forget_learned_secrets():
+    """The redactor remembers credentials for the whole process; keep tests independent."""
+    redaction.forget_all()
+    yield
 
 
 @pytest.fixture

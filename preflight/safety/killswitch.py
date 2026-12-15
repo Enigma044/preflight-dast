@@ -14,6 +14,8 @@ import threading
 import time
 from pathlib import Path
 
+from .approval import require_human
+
 
 class KillSwitchEngaged(RuntimeError):
     """Raised when a request is attempted while the kill switch is engaged."""
@@ -44,7 +46,15 @@ class KillSwitch:
                 pass
 
     def is_engaged(self) -> bool:
-        return self._engaged or self._path.exists()
+        if self._engaged:
+            return True
+        try:
+            self._path.stat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass  # the flag cannot be read: assume the worst
+        return True
 
     def reason(self) -> str:
         if self._engaged:
@@ -62,6 +72,7 @@ class KillSwitch:
         """Clear the switch. Humans only (CLI or operator UI)."""
         if not by.strip():
             raise ValueError("a named human must release the kill switch")
+        require_human(by)
         with self._lock:
             self._engaged = False
             self._reason = ""
@@ -69,15 +80,20 @@ class KillSwitch:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI: ``python -m preflight.safety.killswitch engage|release|status [--out out]``."""
+    """CLI: ``python -m preflight.safety.killswitch engage|release|status [--by NAME] [--out out]``."""
     args = list(sys.argv[1:] if argv is None else argv)
     out = Path(args[args.index("--out") + 1]) if "--out" in args else Path("out")
     ks = KillSwitch(out / "KILL")
+    by = args[args.index("--by") + 1] if "--by" in args else ""
     cmd = args[0] if args else "status"
-    if cmd == "engage":
-        ks.engage("operator CLI", by="operator")
+    if cmd == "engage":  # stopping never needs a name
+        ks.engage("operator CLI", by=by or "operator")
     elif cmd == "release":
-        ks.human_release(by="operator")
+        try:
+            ks.human_release(by)
+        except (PermissionError, ValueError) as exc:
+            print(f"not released: {exc}. Use --by <your name>")
+            return 2
     print("ENGAGED: " + ks.reason() if ks.is_engaged() else "clear")
     return 0
 

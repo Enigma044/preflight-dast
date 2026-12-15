@@ -2,7 +2,6 @@
 
 import json
 import re
-import socket
 import threading
 import time
 from pathlib import Path
@@ -21,16 +20,14 @@ from preflight.safety.gateway import Gateway
 from target import gen_data
 from target.app import app
 from target.store import DEPLOY_TOKEN, PASSWORD
-from tests.conftest import SAFETY
+from tests.conftest import SAFETY, free_port
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture
 def rig(tmp_path):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     pol = tmp_path / "policy"
     pol.mkdir()
     for name in ("scope.yaml", "limits.yaml", "reserved_actions.yaml"):
@@ -127,6 +124,7 @@ def test_full_loop_deploy_to_auto_close(rig):
                if '"agent_action"' in x]
     assert {a["data"]["action"] for a in actions} == {"propose_invariants", "plan_checks"}
     assert all(a["data"]["prompt_version"] for a in actions)  # explainability: version logged
+
 
 
 def test_nothing_runs_until_a_human_confirms(rig):

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from preflight.safety.files import replace_file
 
 
 class RunState:
@@ -35,6 +36,4 @@ class RunState:
 
     def flush(self) -> None:
         with self._lock:
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.data, indent=1, default=str), encoding="utf-8")
-            os.replace(tmp, self.path)
+            replace_file(self.path, json.dumps(self.data, indent=1, default=str))

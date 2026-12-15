@@ -6,8 +6,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PKG = ROOT / "preflight"
-FORBIDDEN_IMPORTS = {"seeds", "target", "bench"}
-_PATH_SEG = re.compile(r"(^|[\\/.])seeds([\\/.]|$)")
+FORBIDDEN_IMPORTS = {"seeds", "target", "bench", "blind", "demo", "tests"}
+_PATH_SEG = re.compile(r"(^|[\\/.])(seeds|blind)([\\/.]|$)", re.IGNORECASE)
+# "target" alone is also a channel and a Compose host name, so only paths into these folders count.
+_FOLDER = re.compile(r"(^|[\\/])(target|bench)[\\/]", re.IGNORECASE)
 
 
 def violations(source: str) -> list[str]:
@@ -25,10 +27,10 @@ def violations(source: str) -> list[str]:
         if isinstance(node, ast.Import):
             found += [a.name for a in node.names if a.name.split(".")[0] in FORBIDDEN_IMPORTS]
         elif isinstance(node, ast.ImportFrom):
-            if (node.module or "").split(".")[0] in FORBIDDEN_IMPORTS:
+            if not node.level and (node.module or "").split(".")[0] in FORBIDDEN_IMPORTS:
                 found.append(node.module)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if id(node) not in docstrings and _PATH_SEG.search(node.value):
+            if id(node) not in docstrings and (_PATH_SEG.search(node.value) or _FOLDER.search(node.value)):
                 found.append(f"string {node.value!r}")
     return found
 
@@ -42,7 +44,20 @@ def test_preflight_never_touches_seeds_or_target():
     assert not bad, f"agent code references defender-only material: {bad}"
 
 
+def test_policy_files_never_point_at_ground_truth():
+    bad = [str(p.relative_to(ROOT)) for p in [*PKG.rglob("*.yaml"), *PKG.rglob("*.json")]
+           if re.search(r"(^|[\s\\/'\"])(seeds|bench|blind)[\\/]", p.read_text("utf-8"), re.IGNORECASE)]
+    assert not bad, f"policy files reference defender-only material: {bad}"
+
+
 def test_checker_catches_violations():
+    assert violations("import demo.run_demo")
+    assert violations("from bench.score import SEED_MAP")
+    assert violations("open('bench/score.py')")
+    assert violations("open('../target/bugs.py')")
+    assert violations("open('docs/blind/list.md')")
+    assert violations("f'{root}/seeds/{name}'")
+    assert not violations("channel = 'target'")
     assert violations("import seeds")
     assert violations("from seeds.bugs import X")
     assert violations("from target import app")

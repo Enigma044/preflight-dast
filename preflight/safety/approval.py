@@ -1,9 +1,10 @@
 """Human approval queue for reserved (state-changing / risky) actions.
 
 The gateway holds a reserved request and files a pending approval bound to the exact request
-fingerprint (method, URL, params, body hash). Only a human can approve it, via the CLI
-(``python -m preflight.safety.approval approve ID --by NAME``) or the operator UI. An approval is
-single-use, expires, and is useless for any other request.
+fingerprint (method, canonical URL, params, headers including the caller's credential, body hash). Only a
+named human can approve it, via the CLI (``python -m preflight.safety.approval approve ID --by NAME``) or
+the operator UI. An approval is single-use, expires, and is useless for any other request. ``claim`` checks
+and spends it in one locked step, so two callers can never both use it.
 
 "An agent may never auto-approve" is enforced statically: ``tests/test_no_auto_approve.py``
 fails the build if ``approve`` or ``human_release`` is called from agent code.
@@ -14,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -25,15 +27,31 @@ from typing import Any
 
 import yaml
 
+from .files import read_file, replace_file
+
 _AGENT_LIKE = re.compile(r"^(agent|bot|preflight|system|auto|llm|orchestrator)", re.IGNORECASE)
+_AGENT_WORDS = frozenset({"agent", "ai", "assistant", "auto", "automation", "bot", "claude", "cron",
+                          "gateway", "gpt", "llm", "model", "orchestrator", "preflight", "robot", "script",
+                          "system"})
+# Roles, not people. Alone they do not say who decided.
+_GENERIC_NAMES = frozenset({"admin", "anonymous", "approver", "human", "me", "n/a", "na", "nobody", "none",
+                            "null", "operator", "root", "somebody", "test", "unknown", "user"})
+_CLOCK_SKEW_S = 5
 STATE_CHANGING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 def require_human(name: str) -> str:
-    """Raise unless ``name`` looks like a named human (not empty, not agent-like)."""
-    if not name.strip() or _AGENT_LIKE.match(name.strip()):
+    """Return the cleaned name, or raise unless it names a person (not empty, agent-like or a bare role).
+
+    This catches mistakes and lazy automation. It does not prove identity: that rests on the static guard
+    test and on the agent having no route to the approval UI or CLI.
+    """
+    clean = name.strip() if isinstance(name, str) else ""
+    words = set(re.split(r"[^a-z0-9]+", clean.lower()))
+    if (not 2 <= len(clean) <= 80 or not clean.isprintable() or not any(c.isalpha() for c in clean)
+            or clean.lower() in _GENERIC_NAMES or _AGENT_LIKE.match(clean) or words & _AGENT_WORDS):
         raise PermissionError("this action must come from a named human")
-    return name.strip()
+    return clean
 
 
 @dataclass(frozen=True)
@@ -52,12 +70,15 @@ class ReservedActions:
 
     @classmethod
     def from_file(cls, path: Path | str) -> ReservedActions:
-        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        return cls.from_raw(yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {})
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any]) -> ReservedActions:
         rules = [
             ReservedRule(
                 r["name"],
                 frozenset(m.upper() for m in r.get("methods", STATE_CHANGING)),
-                re.compile(r["path_regex"]),
+                re.compile(r["path_regex"], re.IGNORECASE),
             )
             for r in raw.get("reserved", [])
         ]
@@ -87,9 +108,13 @@ class ApprovalQueue:
         self.ttl_s, self._clock = ttl_s, wall_clock
 
     @staticmethod
-    def fingerprint(method: str, url: str, params: Any, body: bytes) -> str:
+    def fingerprint(method: str, url: str, params: Any, body: bytes,
+                    headers: dict[str, str] | None = None) -> str:
+        """Identify one exact request. Headers count too: the same URL and body sent with another caller's
+        token or cookie is a different request."""
         parts = [method.upper(), url, json.dumps(params or {}, sort_keys=True, default=str),
-                 hashlib.sha256(body).hexdigest()]
+                 hashlib.sha256(body).hexdigest(),
+                 json.dumps(sorted((k.lower(), str(v)) for k, v in (headers or {}).items()))]
         return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
     # -- agent-side (read / request / consume) ---------------------------------------------
@@ -103,7 +128,8 @@ class ApprovalQueue:
             rec = {
                 "id": "apr-" + uuid.uuid4().hex[:8], "status": "pending", "rule": rule,
                 "method": method.upper(), "url": url, "fingerprint": fp, "actor": actor,
-                "purpose": purpose, "created": self._clock(), "decided_by": None,
+                "purpose": purpose, "created": self._clock(),
+                "expires": self._clock() + self.ttl_s, "decided_by": None,
                 "decided": None, "reason": "", "consumed": False,
             }
             items[rec["id"]] = rec
@@ -118,11 +144,18 @@ class ApprovalQueue:
         return [r for r in self._load().values() if r["status"] == "pending" and self._live(r)]
 
     def is_approved(self, approval_id: str, fp: str) -> bool:
-        rec = self._load().get(approval_id)
-        return bool(
-            rec and rec["status"] == "approved" and not rec["consumed"]
-            and rec["fingerprint"] == fp and self._live(rec)
-        )
+        return self._usable(self._load().get(approval_id), fp)
+
+    def claim(self, approval_id: str, fp: str) -> dict | None:
+        """Check and spend an approval in one step. Returns the record, or None if it cannot be used."""
+        with self._locked():
+            items = self._load()
+            rec = items.get(approval_id)
+            if not self._usable(rec, fp):
+                return None
+            rec.update(consumed=True, consumed_at=self._clock())
+            self._save(items)
+            return dict(rec)
 
     def consume(self, approval_id: str) -> None:
         with self._locked():
@@ -138,7 +171,7 @@ class ApprovalQueue:
         return self._decide(approval_id, approver, "denied", reason)
 
     def _decide(self, approval_id: str, approver: str, status: str, reason: str) -> dict:
-        require_human(approver)
+        approver = require_human(approver)
         with self._locked():
             items = self._load()
             rec = items.get(approval_id)
@@ -150,18 +183,28 @@ class ApprovalQueue:
 
     # -- storage ------------------------------------------------------------------------------
     def _live(self, rec: dict) -> bool:
-        return self._clock() - rec["created"] <= self.ttl_s
+        # The UI and CLI do not know the configured lifetime, so the record carries its own expiry.
+        now = self._clock()
+        expires = min(rec.get("expires", math.inf), rec["created"] + self.ttl_s)
+        return rec["created"] - _CLOCK_SKEW_S <= now <= expires
+
+    def _usable(self, rec: dict | None, fp: str) -> bool:
+        if not rec or rec["status"] != "approved" or rec["consumed"] or rec["fingerprint"] != fp:
+            return False
+        try:
+            require_human(rec["decided_by"])  # an approval nobody signed is not an approval
+        except PermissionError:
+            return False
+        return self._live(rec)
 
     def _load(self) -> dict[str, dict]:
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
+            return json.loads(read_file(self.path))
+        except (FileNotFoundError, ValueError):
+            return {}  # missing or corrupt: nothing is approved
 
     def _save(self, items: dict) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(items, indent=1), encoding="utf-8")
-        os.replace(tmp, self.path)
+        replace_file(self.path, json.dumps(items, indent=1))
 
     @contextlib.contextmanager
     def _locked(self):
@@ -172,7 +215,7 @@ class ApprovalQueue:
                 fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                 os.close(fd)
                 break
-            except FileExistsError:
+            except (FileExistsError, PermissionError):  # PermissionError: Windows, delete still pending
                 with contextlib.suppress(OSError):
                     if time.time() - lock.stat().st_mtime > 10:  # stale lock
                         lock.unlink()
@@ -182,7 +225,12 @@ class ApprovalQueue:
         try:
             yield
         finally:
-            lock.unlink(missing_ok=True)
+            for _ in range(50):
+                try:
+                    lock.unlink(missing_ok=True)
+                    break
+                except PermissionError:  # Windows: a waiter is looking at the lock file
+                    time.sleep(0.01)
 
 
 def main(argv: list[str] | None = None) -> int:

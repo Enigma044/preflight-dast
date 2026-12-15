@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from preflight.safety.audit import redact_json, redact_text
-from preflight.safety.gateway import ApprovalRequired, Gateway, TransportError
+from preflight.safety.gateway import ApprovalRequired, Gateway, GatewayError
+from preflight.safety.redaction import redact_json, redact_text, redact_url
 
 
 class Inconclusive(Exception):
@@ -44,8 +45,8 @@ class Exchange:
 
     def evidence(self) -> dict[str, Any]:
         """Redacted, size-capped record safe to store in a ticket."""
-        return {"label": self.label, "actor": self.actor, "method": self.method, "path": self.path,
-                "url": self.url, "status": self.status,
+        return {"label": self.label, "actor": self.actor, "method": self.method,
+                "path": redact_url(self.path), "url": redact_url(self.url), "status": self.status,
                 "request_body": redact_json(self.request_body), "approval_id": self.approval_id,
                 "response": redact_text(self.raw, 600)}
 
@@ -64,14 +65,16 @@ class ApiClient:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         approval_id = None
         resp = None
+        key = uuid.uuid4().hex  # one logical call reaches the target at most once
         for _ in range(2):  # a second pass happens only after a human approved
             try:
                 resp = self.gw.send(method, url, headers=headers, json_body=json, params=params,
-                                    actor="agent", purpose=purpose or label, approval_id=approval_id)
+                                    actor="agent", purpose=purpose or label, approval_id=approval_id,
+                                    idempotency_key=key)
                 break
             except ApprovalRequired as held:
                 approval_id = self._wait(held.approval_id, label)
-            except TransportError as exc:
+            except GatewayError as exc:  # refused or failed; the gateway has already audited why
                 raise Inconclusive(str(exc)) from exc
         if resp is None:
             raise Inconclusive(f"{label}: approval did not release the request")
@@ -88,6 +91,8 @@ class ApiClient:
             if rec and rec["status"] == "approved":
                 return approval_id
             if rec and rec["status"] == "denied":
+                self.gw.audit.append("approval_denied", approval_id=approval_id, denied_by=rec["decided_by"],
+                                     reason=rec.get("reason", ""))
                 raise Inconclusive(f"approval {approval_id} denied: {rec.get('reason', '')}")
             self._sleep(0.2)
         raise Inconclusive(f"approval {approval_id} not decided within {self.approval_wait_s:.0f}s")

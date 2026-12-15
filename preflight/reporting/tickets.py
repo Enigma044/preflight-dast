@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any
@@ -11,6 +10,7 @@ from typing import Any
 import yaml
 
 from preflight.discovery.invariant_schema import CheckPlan
+from preflight.safety.files import read_file, replace_file
 from preflight.triage.triage import Triaged
 
 FIXES = Path(__file__).with_name("fixes.yaml")
@@ -30,8 +30,8 @@ class TicketStore:
 
     def all(self) -> list[dict[str, Any]]:
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            return json.loads(read_file(self.path))
+        except (FileNotFoundError, ValueError):
             return []
 
     def get(self, ticket_id: str) -> dict[str, Any]:
@@ -81,9 +81,7 @@ class TicketStore:
         self._write(tickets)
 
     def _write(self, tickets: list[dict[str, Any]]) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(tickets, indent=1), encoding="utf-8")
-        os.replace(tmp, self.path)
+        replace_file(self.path, json.dumps(tickets, indent=1))
 
     def _render(self, t: dict[str, Any]) -> None:
         def ex(e: dict) -> str:

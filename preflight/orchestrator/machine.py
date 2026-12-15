@@ -75,7 +75,7 @@ class Orchestrator:
                     self.gw.scope.check(e["data"]["method"], e["data"]["url"])
                 except ScopeViolation:
                     out_of_scope += 1
-        ver = AuditLog.verify(path)
+        ver = AuditLog.verify(path, expected_head=self.gw.audit.head)
         return {"requests_sent": self.gw.stats["sent"], "refused": self.gw.stats["refused"],
                 "held_for_approval": self.gw.stats["held"],
                 "approvals_used": sum(1 for e in events if e["event"] == "approval_used"),

@@ -1,6 +1,8 @@
 # Approved scope. The gateway refuses any request outside it and logs the refusal.
 # A SHA-256 of this file is taken at start-up; any change mid-run trips the kill switch.
 # Default: the local synthetic target only. Never add a real host here.
+# These lists can only narrow the hard ceiling in ceiling.py (loopback or the Compose service `target`,
+# http, port 8000). Anything wider, or an unknown setting, stops the gateway from starting.
 allowed_hosts:
   - 127.0.0.1
   - localhost
@@ -16,7 +18,10 @@ allowed_methods:
   - PUT
   - PATCH
   - DELETE
+# Optional: allowed_path_prefixes, for example [/api/v1]. Default: every path except /_deploy.
+
 # LLM channel (separate from the target scope). Empty = LLM calls are refused.
+# Its ceiling is https POST to api.anthropic.com:443/v1/messages and nothing else.
 # To use the Anthropic provider, add api.anthropic.com here BEFORE starting a run.
 # Prompts then contain the inferred API map of the synthetic target.
 llm_hosts: []
