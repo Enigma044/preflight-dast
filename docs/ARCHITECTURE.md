@@ -9,6 +9,7 @@ See the diagrams in the README. Components and where they live:
 | Safety gateway, approvals, kill switch, audit | `preflight/safety/` | done |
 | Change watcher | `preflight/orchestrator/watcher.py` | done: version + bundle hash |
 | Recon + inventory + OpenAPI | `preflight/recon/`, `preflight/inventory/` | done: bundle (regex), HAR, logs |
+| Knowledge graph (roles, tenants, params, workflows, invariants, deploys) | `preflight/knowledge/`, `preflight/recon/crawler.py`, `introspect.py`, `router_dump.py` | done: see `KNOWLEDGE_GRAPH.md` |
 | Invariant proposal + validation + rulebook | `preflight/discovery/`, `preflight/llm/` | done: recorded replay |
 | Planner (one plan per confirmed invariant) | `preflight/planning/` | done |
 | Flow replay, 8 property checks, verifier | `preflight/execution/` | done |

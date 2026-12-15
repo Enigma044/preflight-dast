@@ -25,6 +25,8 @@ class Config:
     poll_s: float = 1.0
     monitor_timeout_s: float = 300.0
     post_fix_sweep: bool = True
+    routes: Path | None = None  # optional router dump the deploy publishes
+    service_inventory: Path | None = None  # optional synthetic DNS / certificate / service fixture
 
 
 def load_config(path: Path | str) -> Config:
@@ -45,4 +47,7 @@ def load_config(path: Path | str) -> Config:
         poll_s=float(raw.get("poll_seconds", 1)),
         monitor_timeout_s=float(raw.get("monitor_timeout_seconds", 300)),
         post_fix_sweep=bool(raw.get("post_fix_sweep", True)),
+        routes=rel(raw["inputs"]["routes"]) if raw["inputs"].get("routes") else None,
+        service_inventory=(rel(raw["inputs"]["service_inventory"])
+                           if raw["inputs"].get("service_inventory") else None),
     )

@@ -8,6 +8,9 @@ Shape of the logs (what inventory should later discover):
 * zombie: /api/v0/bookings/{id}, traffic only 35-90 days ago, nothing since;
 * shadow: /internal/debug/config and the supplier webhook, rare and from internal callers,
   never referenced by the front-end bundle.
+
+Identity traffic comes from its own random stream, so the rows above are the same as before it existed.
+The mail sink and the fixture reset are test infrastructure: they appear in neither the logs nor the HAR.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ from fastapi.testclient import TestClient
 
 from . import bugs
 from .app import app
-from .store import DEPLOY_TOKEN, PASSWORD
+from .store import DEPLOY_TOKEN, PASSWORD, VICTIMS, mailbox_key, persona_password, victim_email
 
 OUT = Path(__file__).resolve().parent / "data"
 ANCHOR = datetime(2026, 11, 19, tzinfo=UTC)
@@ -47,8 +50,20 @@ ACTIVE = [
     ("POST", "/api/v1/suppliers/test-connection", 0.2, ("admin",)),
 ]
 
+IDENTITY = [
+    ("POST", "/api/v1/auth/password-reset/request", 3, ("admin", "agent", "sub_agent")),
+    ("POST", "/api/v1/auth/password-reset/confirm", 2, ("admin", "agent", "sub_agent")),
+    ("POST", "/api/v1/auth/step-up", 2, ("admin", "agent", "sub_agent")),
+    ("PATCH", "/api/v1/agency/profile/email", 1, ("admin", "agent", "sub_agent")),
+    ("POST", "/api/v1/agency/profile/email/confirm", 1, ("admin", "agent", "sub_agent")),
+    ("GET", "/api/v1/wallet", 5, ("admin", "agent")),
+    ("GET", "/api/v1/pnr/{pnr}", 6, ("admin", "agent", "sub_agent")),
+]
+
 
 def _fill(template: str, rnd: random.Random) -> str:
+    if "{pnr}" in template:  # drawn only here, so the older templates use the stream as before
+        return template.replace("{pnr}", rnd.choice(["PNR-1002", "PNR-2002"]))
     return (template.replace("{booking}", f"BK-{rnd.choice([1001, 1002, 2001, 2002, 3001, 3002])}")
             .replace("{invoice}", f"INV-{rnd.choice([1002, 2002, 3001])}")
             .replace("{customer}", f"C{rnd.randint(1, 4)}")
@@ -83,6 +98,14 @@ def access_logs(days: int, rnd: random.Random) -> list[dict]:
         if d % 3 == 0:
             ts = day.replace(hour=rnd.randint(0, 23), minute=rnd.randint(0, 59), second=0)
             rows.append(_line(ts, "POST", "/webhooks/supplier", "agent", rnd, "supplier-ip"))
+    idr = random.Random(rnd.getrandbits(64))  # drawn last: the rows above do not change
+    id_weights = [w for _, _, w, _ in IDENTITY]
+    for d in range(days):
+        day = ANCHOR - timedelta(days=d)
+        for _ in range(idr.randint(6, 12)):
+            method, tmpl, _, roles = idr.choices(IDENTITY, id_weights)[0]
+            ts = day.replace(hour=idr.randint(4, 17), minute=idr.randint(0, 59), second=idr.randint(0, 59))
+            rows.append(_line(ts, method, _fill(tmpl, idr), idr.choice(roles), idr, "partner-ip"))
     rows.sort(key=lambda r: r["ts"])
     return rows
 
@@ -94,10 +117,12 @@ class Recorder:
         self.client, self.entries = client, []
         self.t = ANCHOR - timedelta(hours=2)
 
-    def call(self, method: str, path: str, token: str | None = None, **kw):
+    def call(self, method: str, path: str, token: str | None = None, recorded: dict | None = None, **kw):
+        """``recorded`` replaces the body written to the HAR, to keep one-time secrets out of it."""
         headers = {"authorization": f"Bearer {token}"} if token else {}
         resp = self.client.request(method, path, headers=headers, **kw)
-        body = kw.get("json")
+        self.client.cookies.clear()  # one client plays every persona: no cookie may carry over
+        body = recorded if recorded is not None else kw.get("json")
         self.entries.append({
             "startedDateTime": self.t.isoformat().replace("+00:00", "Z"),
             "time": 12,
@@ -122,9 +147,14 @@ def journeys() -> dict:
                     json={"version": "har-baseline", "mode": "fixed", "reset": True})
         rec = Recorder(client)
 
-        def login(email: str) -> str:
+        def login(email: str, password: str = PASSWORD) -> str:
             return rec.call("POST", "/api/v1/auth/login",
-                            json={"email": email, "password": PASSWORD}).json()["token"]
+                            json={"email": email, "password": password}).json()["token"]
+
+        def mail_token(address: str, kind: str) -> str:  # read out of band, not recorded
+            msgs = client.get("/_mail/messages", params={"address": address},
+                              headers={"x-mailbox-key": mailbox_key(address)}).json()["messages"]
+            return next(m["token"] for m in msgs if m["kind"] == kind)
 
         for tenant, cust in (("acme", "C1"), ("beta", "C3")):
             agent = login(f"agent@{tenant}.test")
@@ -163,12 +193,59 @@ def journeys() -> dict:
                                 json={"offer_id": 4, "nights": 1, "pax": 1})
             rec.call("GET", "/api/v1/bookings", sub)
             assert sub_hold.status_code == 200
+
+        agent = login("agent@acme.test")  # protected reads
+        rec.call("GET", "/api/v1/wallet", agent)
+        rec.call("GET", "/api/v1/pnr/PNR-1002", agent)
+
+        # identity: a persona that owns nothing changes its email after a step-up, logs out, and
+        # resets its password. One-time tokens and the new password are not written to the HAR.
+        victim = victim_email(VICTIMS)
+        password = persona_password(victim)
+        tok = login(victim, password)
+        rec.call("GET", "/api/v1/me", tok)
+        tok = rec.call("POST", "/api/v1/auth/step-up", tok, json={"password": password}).json()["token"]
+        new_email = "new-journey@mail.test"
+        assert rec.call("PATCH", "/api/v1/agency/profile/email", tok,
+                        json={"new_email": new_email}).status_code == 202
+        rec.call("POST", "/api/v1/agency/profile/email/confirm",
+                 json={"token": mail_token(new_email, "email_confirm")}, recorded={"token": "<redacted>"})
+        rec.call("GET", "/api/v1/me", tok)
+        rec.call("POST", "/api/v1/auth/logout", tok)
+        rec.call("POST", "/api/v1/auth/password-reset/request", json={"email": new_email})
+        done = rec.call("POST", "/api/v1/auth/password-reset/confirm",
+                        json={"token": mail_token(new_email, "password_reset"),
+                              "new_password": password + "x"},
+                        recorded={"token": "<redacted>", "new_password": "<redacted>"})
+        assert done.status_code == 200
         entries = rec.entries
         client.post("/_deploy", headers={"x-deploy-token": DEPLOY_TOKEN},
                     json={"version": "v1.0.0", "mode": "vulnerable", "reset": True})
     bugs.state.deploys = 0
     return {"log": {"version": "1.2", "creator": {"name": "synthetic-recorder", "version": "1"},
                     "entries": entries}}
+
+
+def flat_routes(routes=None, prefix: str = "") -> list[tuple[str, str, str]]:
+    """(method, path, name) for every route, including routers added with ``include_router``.
+
+    FastAPI 0.141 keeps an included router as one entry (``original_router`` plus an include
+    context), so ``app.routes`` alone misses the identity routes.
+    """
+    out: list[tuple[str, str, str]] = []
+    for r in app.routes if routes is None else routes:
+        if hasattr(r, "original_router"):
+            ctx = getattr(r, "include_context", None)
+            out += flat_routes(r.original_router.routes, prefix + (getattr(ctx, "prefix", "") or ""))
+        elif hasattr(r, "methods"):
+            out += [(m, prefix + r.path, r.name) for m in r.methods - {"HEAD", "OPTIONS"}]
+    return sorted(set(out))
+
+
+def router_dump(version: str = "v1.0.0") -> dict:
+    """The route table the deploy pipeline publishes for a build: what the router declares."""
+    routes = flat_routes()
+    return {"version": version, "routes": [{"method": m, "path": p, "name": n} for m, p, n in routes]}
 
 
 def main() -> None:
@@ -180,7 +257,8 @@ def main() -> None:
     for name, rows in (("access_30d.jsonl", recent), ("access_90d.jsonl", full)):
         (OUT / name).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     (OUT / "journeys.har").write_text(json.dumps(journeys(), indent=1), encoding="utf-8")
-    print(f"wrote {len(recent)} (30d) and {len(full)} (90d) log lines and journeys.har to {OUT}")
+    (OUT / "routes.json").write_text(json.dumps(router_dump(), indent=1), encoding="utf-8")
+    print(f"wrote {len(recent)} (30d) and {len(full)} (90d) log lines, journeys.har and routes.json to {OUT}")
 
 
 if __name__ == "__main__":

@@ -3,247 +3,280 @@
 Every request an agent wants to make goes through ``Gateway.send``. In order, it:
 
 1. checks the kill switch (memory flag + ``out/KILL``);
-2. verifies the SHA-256 of the policy files (scope, limits, reserved actions); tampering trips
-   the kill switch;
-3. checks scope: scheme, host, port and method must be on the allowlist; no URL credentials;
-4. holds reserved actions (pay / cancel / refund / role change / supplier callbacks) until a
+2. verifies the SHA-256 of every policy file; tampering trips the kill switch;
+3. reduces the URL to one canonical form and checks it against ``scope.yaml`` *and* the hard ceiling in
+   ``ceiling.py``. That form is what is checked, approved, logged and sent;
+4. checks headers and the size of URL, headers and body;
+5. answers from memory if this idempotency key was already used for the same request;
+6. holds reserved actions (pay / cancel / refund / role change / supplier callbacks) until a
    human has approved that exact request;
-5. rate-limits (token bucket) and honours health backoff (p90 latency / 5xx rate);
-6. re-checks the kill switch immediately before sending;
-7. sends (no redirects, no proxies, capped body and response size) and writes the request and the
-   response to the hash-chained audit log, secrets redacted.
+7. waits for a free slot, a rate-limit token and any health backoff, watching the kill switch;
+8. re-checks the kill switch and policy files, pins the host to a checked IP address and spends the approval;
+9. checks the kill switch a last time and sends (no redirects, no proxies, no shared cookies, capped size
+   and time). Request and response go to the hash-chained audit log, secrets redacted.
 
 Every refusal is audited too. ``tests/test_egress_guard.py`` fails the build if any other module
 under ``preflight/`` imports an HTTP or socket library.
+
+Target and LLM traffic are separate channels: each has its own destination policy, limits, rate bucket and
+health state. They share the kill switch, the policy check and the audit log.
 """
 
 from __future__ import annotations
 
-import hashlib
+import contextlib
+import ipaddress
 import itertools
 import json
-import math
 import re
+import socket
 import threading
 import time
-from collections import deque
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+import unicodedata
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, replace
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
-from typing import Any
-from urllib.parse import SplitResult, urlsplit
+from typing import Any, NoReturn
+from urllib.parse import quote, unquote_to_bytes, urlsplit
 
 import httpx
-import yaml
 
-from .approval import ApprovalQueue, ReservedActions
-from .audit import AuditLog, redact_headers, redact_text, redact_url
+from . import ceiling
+from .approval import STATE_CHANGING, ApprovalQueue, ReservedActions
+from .audit import AuditLog
+from .errors import (
+    ApprovalRequired,
+    DuplicateRequest,
+    GatewayError,
+    PolicyError,
+    RateLimitExceeded,
+    RequestRejected,
+    ScopeViolation,
+    TransportError,
+)
 from .killswitch import KillSwitch, KillSwitchEngaged
+from .limits import Channel, Limits, PolicyIntegrity, yaml_map
+from .redaction import learn, learn_json, redact_headers, redact_text, redact_url
 
 SAFETY_DIR = Path(__file__).resolve().parent
+_PKG = SAFETY_DIR.parent
+# Other files that decide what is tested, hidden or reported. Hash-checked together with the safety policies.
+DECISION_FILES = {
+    "ceiling": SAFETY_DIR / "ceiling.py",
+    "sensitive_fields": _PKG / "execution" / "sensitive_fields.yaml",
+    "llm": _PKG / "llm" / "llm.yaml",
+    "severity": _PKG / "triage" / "severity.yaml",
+    "ownership": _PKG / "triage" / "ownership.yaml",
+    "fixes": _PKG / "reporting" / "fixes.yaml",
+    "knowledge": _PKG / "knowledge" / "knowledge.yaml",
+}
 USER_AGENT = "Preflight-DAST/0.1 (authorized test of synthetic target)"
+REPLAY_CACHE = 256  # responses kept for idempotent replay; used keys are remembered for the whole run
+
 _BAD_URL_CHARS = re.compile(r"[\s\x00-\x1f\x7f\\]")
+_BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_PATH_SAFE = "/:@!$&()*+,=-._~"
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+\Z")
+_BAD_HEADER_VALUE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}\Z")
+_COOKIE_ATTRIBUTES = frozenset({"path", "domain", "expires", "max-age", "samesite"})
+# Headers that could re-route a request, change its method after our checks, or smuggle in a second one.
+_BANNED_HEADERS = frozenset({
+    "host", "connection", "content-length", "transfer-encoding", "te", "trailer", "upgrade", "expect",
+    "keep-alive", "proxy-authorization", "proxy-connection", "accept-encoding",
+    "x-http-method", "x-http-method-override", "x-method-override", "x-original-url", "x-rewrite-url",
+})
+_PRIVATE_NETS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+Resolver = Callable[[str, int], Iterable[str]]
 
 
-class GatewayError(Exception):
-    """Base class for gateway refusals and transport failures."""
+# -- destination policy ---------------------------------------------------------------------
 
 
-class ScopeViolation(GatewayError):
-    pass
+@dataclass(frozen=True)
+class Destination:
+    """A checked URL in canonical form. Only this form is approved, logged and sent."""
+
+    method: str
+    scheme: str
+    host: str
+    port: int
+    path: str  # decoded once; the reserved and forbidden rules match on this
+    target: str  # encoded path plus query, exactly as sent
+
+    @property
+    def netloc(self) -> str:
+        return self.host if self.port == _DEFAULT_PORTS[self.scheme] else f"{self.host}:{self.port}"
+
+    @property
+    def url(self) -> str:
+        return f"{self.scheme}://{self.netloc}{self.target}"
 
 
-class RequestRejected(GatewayError):
-    pass
+def canonicalise(method: str, url: str, params: Mapping[str, Any] | None = None) -> Destination:
+    """Parse ``url`` strictly or raise ScopeViolation. Never resolves or connects.
+
+    Anything two parsers could read differently is refused, not repaired: non-ASCII characters, encoded
+    slashes, double encoding, dot or empty segments, path parameters and fragments.
+    """
+    if not isinstance(url, str) or not url.isascii() or _BAD_URL_CHARS.search(url):
+        raise ScopeViolation("illegal characters in URL")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise ScopeViolation("malformed URL") from None
+    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
+    if scheme not in _DEFAULT_PORTS:
+        raise ScopeViolation(f"scheme {scheme!r} not allowed")
+    if "@" in parts.netloc:
+        raise ScopeViolation("credentials in URL not allowed")
+    if not host:
+        raise ScopeViolation("URL has no host")
+    if "#" in url:
+        raise ScopeViolation("URL fragments are not allowed")
+    return Destination(method.upper(), scheme, host, _DEFAULT_PORTS[scheme] if port is None else port,
+                       *_canonical_target(parts.path, parts.query, params))
 
 
-class RateLimitExceeded(GatewayError):
-    pass
+def _canonical_target(raw_path: str, raw_query: str, params: Mapping[str, Any] | None) -> tuple[str, str]:
+    if _BAD_PERCENT.search(raw_path):
+        raise ScopeViolation("malformed percent-encoding in path")
+    try:
+        path = unquote_to_bytes(raw_path or "/").decode("utf-8")
+    except UnicodeDecodeError:
+        raise ScopeViolation("path is not valid UTF-8") from None
+    if re.search(r"%(2f|5c)", raw_path, re.IGNORECASE) or re.search(r"%[0-9A-Fa-f]{2}", path):
+        raise ScopeViolation("ambiguous encoding in path (encoded slash or double encoding)")
+    if (not path.startswith("/") or not path.isprintable() or "\\" in path or ";" in path
+            or unicodedata.normalize("NFKC", path) != path):
+        raise ScopeViolation("illegal characters in path")
+    segments = path.split("/")[1:]
+    if any(x in (".", "..") for x in segments) or "" in segments[:-1]:
+        raise ScopeViolation("dot or empty segments in path are not allowed")
+    query = str(httpx.QueryParams(raw_query).merge(params or {}))
+    return path, quote(path, safe=_PATH_SAFE) + (f"?{query}" if query else "")
 
 
-class TransportError(GatewayError):
-    pass
+def _check(dest: Destination, allowed: ceiling.Ceiling, where: str) -> None:
+    if dest.scheme not in allowed.schemes:
+        raise ScopeViolation(f"scheme {dest.scheme!r} is outside {where}")
+    if dest.host not in allowed.hosts:
+        raise ScopeViolation(f"host {dest.host!r} is outside {where}")
+    if dest.port not in allowed.ports:
+        raise ScopeViolation(f"port {dest.port} is outside {where}")
+    if dest.method not in allowed.methods:
+        raise ScopeViolation(f"method {dest.method} is outside {where}")
+    if allowed.paths is not None and dest.path not in allowed.paths:
+        raise ScopeViolation(f"path {dest.path} is outside {where}")
 
 
-class ApprovalRequired(GatewayError):
-    def __init__(self, approval_id: str, rule: str):
-        super().__init__(f"{rule} needs human approval: {approval_id}")
-        self.approval_id, self.rule = approval_id, rule
+def check_target_ceiling(dest: Destination) -> None:
+    _check(dest, ceiling.TARGET, "the hard ceiling")
+    if any(p.search(dest.path) for p in ceiling.FORBIDDEN_TARGET_PATHS):
+        raise ScopeViolation(f"path {dest.path} is never allowed: the agent may not change the build")
 
 
-# -- policy ---------------------------------------------------------------------------------
+def _only_narrows(setting: str, asked: frozenset, most: frozenset) -> None:
+    if extra := asked - most:
+        raise PolicyError(f"scope.yaml may only narrow the hard ceiling; {setting} asks for "
+                          f"{sorted(map(str, extra))}")
+
+
+@dataclass(frozen=True)
+class LlmPolicy:
+    """Where LLM calls may go. Separate from the target scope; no host is allowed by default."""
+
+    hosts: frozenset[str] = frozenset()
+    ports: frozenset[int] = frozenset({443})
+
+    def __post_init__(self) -> None:
+        _only_narrows("llm_hosts", self.hosts, ceiling.LLM.hosts)
+        _only_narrows("llm_ports", self.ports, ceiling.LLM.ports)
+
+    def check(self, method: str, url: str, params: Mapping[str, Any] | None = None) -> Destination:
+        dest = canonicalise(method, url, params)
+        _check(dest, ceiling.LLM, "the LLM ceiling")
+        _check(dest, ceiling.LLM._replace(hosts=self.hosts, ports=self.ports),
+               "the LLM allowlist (llm_hosts is empty by default)")
+        return dest
+
+
+_SCOPE_KEYS = frozenset({"allowed_hosts", "allowed_ports", "allowed_schemes", "allowed_methods",
+                         "allowed_path_prefixes", "llm_hosts", "llm_ports"})
 
 
 @dataclass(frozen=True)
 class Scope:
+    """What ``scope.yaml`` allows on the target. It can only be a subset of ``ceiling.TARGET``."""
+
     hosts: frozenset[str]
     ports: frozenset[int]
     schemes: frozenset[str]
     methods: frozenset[str]
-    llm_hosts: frozenset[str] = frozenset()  # separate, default-empty allowlist for LLM calls
-    llm_ports: frozenset[int] = frozenset({443})
+    path_prefixes: tuple[str, ...] = ("/",)
+    llm: LlmPolicy = LlmPolicy()
+
+    def __post_init__(self) -> None:
+        _only_narrows("allowed_hosts", self.hosts, ceiling.TARGET.hosts)
+        _only_narrows("allowed_ports", self.ports, ceiling.TARGET.ports)
+        _only_narrows("allowed_schemes", self.schemes, ceiling.TARGET.schemes)
+        _only_narrows("allowed_methods", self.methods, ceiling.TARGET.methods)
+        if not all(p.startswith("/") for p in self.path_prefixes):
+            raise PolicyError("scope.yaml: allowed_path_prefixes must start with '/'")
 
     @classmethod
     def from_file(cls, path: Path | str) -> Scope:
-        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
-        return cls(
-            frozenset(str(h).lower() for h in raw.get("allowed_hosts", [])),
-            frozenset(int(p) for p in raw.get("allowed_ports", [])),
-            frozenset(str(s).lower() for s in raw.get("allowed_schemes", ["http"])),
-            frozenset(str(m).upper() for m in raw.get("allowed_methods", ["GET"])),
-            frozenset(str(h).lower() for h in raw.get("llm_hosts", [])),
-            frozenset(int(p) for p in raw.get("llm_ports", [443])),
-        )
-
-    def check_llm(self, method: str, url: str) -> SplitResult:
-        """LLM channel: https POST to an explicitly allowlisted host only."""
-        if _BAD_URL_CHARS.search(url):
-            raise ScopeViolation("illegal characters in URL")
-        try:
-            parts = urlsplit(url)
-            port = parts.port
-        except ValueError:
-            raise ScopeViolation("malformed URL") from None
-        host = (parts.hostname or "").rstrip(".").lower()
-        if parts.scheme.lower() != "https" or parts.username is not None:
-            raise ScopeViolation("LLM channel is https only, no URL credentials")
-        if host not in self.llm_hosts:
-            raise ScopeViolation(f"LLM host {host!r} is not allowlisted (llm_hosts is empty by default)")
-        if (port or 443) not in self.llm_ports or method != "POST":
-            raise ScopeViolation("LLM channel allows POST on allowlisted ports only")
-        return parts
-
-    def check(self, method: str, url: str) -> SplitResult:
-        """Return the parsed URL or raise ScopeViolation. Never resolves or connects."""
-        if _BAD_URL_CHARS.search(url):
-            raise ScopeViolation("illegal characters in URL")
-        try:
-            parts = urlsplit(url)
-            port = parts.port
-        except ValueError:
-            raise ScopeViolation("malformed URL") from None
-        scheme = parts.scheme.lower()
-        if scheme not in self.schemes:
-            raise ScopeViolation(f"scheme {scheme!r} not allowed")
-        if parts.username is not None or parts.password is not None:
-            raise ScopeViolation("credentials in URL not allowed")
-        host = (parts.hostname or "").rstrip(".").lower()
-        if host not in self.hosts:
-            raise ScopeViolation(f"host {host!r} is outside the approved scope")
-        if (port or _DEFAULT_PORTS.get(scheme, 0)) not in self.ports:
-            raise ScopeViolation(f"port {port or _DEFAULT_PORTS.get(scheme)} is not allowed")
-        if method not in self.methods:
-            raise ScopeViolation(f"method {method} not allowed")
-        return parts
-
-
-@dataclass(frozen=True)
-class Limits:
-    rps: float
-    burst: int
-    max_wait_s: float
-    window: int
-    min_samples: int
-    p90_ms: float
-    error_rate: float
-    backoff_initial_s: float
-    backoff_max_s: float
-    backoff_mult: float
-    recover_after: int
-    timeout_s: float
-    max_body: int
-    max_response: int
-    max_concurrency: int
+        return cls.from_raw(yaml_map(Path(path).read_text(encoding="utf-8"), "scope.yaml"))
 
     @classmethod
-    def from_file(cls, path: Path | str) -> Limits:
-        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
-        rl, h, rq = raw.get("rate_limit", {}), raw.get("health", {}), raw.get("request", {})
-        return cls(
-            float(rl.get("requests_per_second", 5)), int(rl.get("burst", 10)),
-            float(rl.get("max_wait_seconds", 30)),
-            int(h.get("window", 20)), int(h.get("min_samples", 8)),
-            float(h.get("p90_latency_ms", 1500)), float(h.get("error_rate", 0.5)),
-            float(h.get("backoff_initial_seconds", 1)), float(h.get("backoff_max_seconds", 30)),
-            float(h.get("backoff_multiplier", 2)), int(h.get("recover_after_healthy", 5)),
-            float(rq.get("timeout_seconds", 10)), int(rq.get("max_body_bytes", 65536)),
-            int(rq.get("max_response_bytes", 1048576)), int(rq.get("max_concurrency", 2)),
-        )
-
-
-class PolicyIntegrity:
-    """SHA-256 of each policy file at start-up; ``changed`` names any that differ later."""
-
-    def __init__(self, paths: Mapping[str, Path]):
-        self._paths = dict(paths)
-        self.hashes = {n: self._hash(p) for n, p in self._paths.items()}
-
-    @staticmethod
-    def _hash(path: Path) -> str:
+    def from_raw(cls, raw: dict[str, Any]) -> Scope:
+        if unknown := set(raw) - _SCOPE_KEYS:
+            raise PolicyError(f"scope.yaml has unknown settings: {sorted(map(str, unknown))}")
+        if bad := [k for k, v in raw.items() if not isinstance(v, list)]:
+            raise PolicyError(f"scope.yaml: these settings must be lists: {sorted(bad)}")
         try:
-            return hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError:
-            return "missing"
+            return cls(
+                frozenset(str(h).lower() for h in raw.get("allowed_hosts", [])),
+                frozenset(int(p) for p in raw.get("allowed_ports", [])),
+                frozenset(str(s).lower() for s in raw.get("allowed_schemes", ["http"])),
+                frozenset(str(m).upper() for m in raw.get("allowed_methods", ["GET"])),
+                tuple(str(p) for p in raw.get("allowed_path_prefixes", ["/"])),
+                LlmPolicy(frozenset(str(h).lower() for h in raw.get("llm_hosts", [])),
+                          frozenset(int(p) for p in raw.get("llm_ports", [443]))),
+            )
+        except (TypeError, ValueError) as exc:
+            raise PolicyError(f"scope.yaml is invalid: {exc}") from exc
 
-    def changed(self) -> str | None:
-        for name, path in self._paths.items():
-            if self._hash(path) != self.hashes[name]:
-                return name
-        return None
-
-
-# -- rate limiting and health ---------------------------------------------------------------
-
-
-class TokenBucket:
-    def __init__(self, rate: float, burst: int, clock: Callable[[], float]):
-        self.rate, self.burst, self._clock = rate, float(burst), clock
-        self._tokens, self._last = float(burst), clock()
-        self._lock = threading.Lock()
-
-    def reserve(self, max_wait: float) -> float:
-        """Take a token; return seconds to wait first. Raise if that exceeds ``max_wait``."""
-        with self._lock:
-            now = self._clock()
-            self._tokens = min(self.burst, self._tokens + (now - self._last) * self.rate)
-            self._last = now
-            wait = 0.0 if self._tokens >= 1 else (1 - self._tokens) / self.rate
-            if wait > max_wait:
-                raise RateLimitExceeded(f"would need to wait {wait:.1f}s (max {max_wait:.0f}s)")
-            self._tokens -= 1
-            return wait
+    def check(self, method: str, url: str, params: Mapping[str, Any] | None = None) -> Destination:
+        """Return the canonical destination or raise ScopeViolation. Never resolves or connects."""
+        dest = canonicalise(method, url, params)
+        check_target_ceiling(dest)
+        _check(dest, ceiling.Ceiling(self.schemes, self.hosts, self.ports, self.methods),
+               "the approved scope")
+        bases = [p.rstrip("/") for p in self.path_prefixes]
+        if not any(dest.path == b or dest.path.startswith(b + "/") for b in bases):
+            raise ScopeViolation(f"path {dest.path} is outside the approved scope")
+        return dest
 
 
-class HealthMonitor:
-    """Backs off, exponentially, when the target looks strained (p90 latency or 5xx rate)."""
+def system_resolver(host: str, port: int) -> list[str]:
+    return [str(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
 
-    def __init__(self, cfg: Limits, clock: Callable[[], float]):
-        self.cfg, self._clock = cfg, clock
-        self._samples: deque[tuple[float, bool]] = deque(maxlen=cfg.window)
-        self._delay, self._until, self._streak = cfg.backoff_initial_s, 0.0, 0
 
-    def record(self, latency_ms: float, error: bool) -> dict[str, float] | None:
-        self._samples.append((latency_ms, error))
-        if len(self._samples) < self.cfg.min_samples:
-            return None
-        lat = sorted(s[0] for s in self._samples)
-        p90 = lat[max(0, math.ceil(0.9 * len(lat)) - 1)]
-        err = sum(1 for s in self._samples if s[1]) / len(self._samples)
-        if p90 > self.cfg.p90_ms or err > self.cfg.error_rate:
-            wait = self._delay
-            self._until = self._clock() + wait
-            self._delay = min(self._delay * self.cfg.backoff_mult, self.cfg.backoff_max_s)
-            self._streak = 0
-            self._samples.clear()  # judge recovery on fresh samples, not the ones that tripped it
-            return {"p90_ms": p90, "error_rate": err, "wait_s": wait}
-        self._streak += 1
-        if self._streak >= self.cfg.recover_after:
-            self._delay = self.cfg.backoff_initial_s
-        return None
-
-    def remaining(self) -> float:
-        return max(0.0, self._until - self._clock())
+def address_allowed(host: str, address: str) -> bool:
+    """Whether ``host`` may live at ``address``. Stops DNS from pointing an allowed name elsewhere."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if host in ceiling.LLM.hosts:
+        return ip.is_global
+    # A Compose service lives on a private bridge network, never on loopback, link-local or the internet.
+    return host in ceiling.DOCKER_HOSTS and any(ip in net for net in _PRIVATE_NETS)
 
 
 # -- the gateway ----------------------------------------------------------------------------
@@ -257,6 +290,8 @@ class GatewayResponse:
     elapsed_ms: float
     request_id: str
     url: str
+    truncated: bool = False  # the body was longer than max_response_bytes
+    replayed: bool = False  # answered from memory: this idempotency key was already sent
 
     @property
     def text(self) -> str:
@@ -264,6 +299,15 @@ class GatewayResponse:
 
     def json(self) -> Any:
         return json.loads(self.body)
+
+
+@dataclass
+class _Attempt:
+    """One use of an idempotency key (or of no key)."""
+
+    fingerprint: str
+    maybe_delivered: bool = False
+    response: GatewayResponse | None = None
 
 
 class Gateway:
@@ -278,31 +322,58 @@ class Gateway:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         wall_clock: Callable[[], float] = time.time,
+        resolver: Resolver = system_resolver,
     ):
         out = Path(out_dir)
-        self._clock, self._sleep = clock, sleep
-        self.scope = Scope.from_file(scope_path)
-        self.limits = Limits.from_file(limits_path)
-        self.reserved = ReservedActions.from_file(reserved_path)
-        self._integrity = PolicyIntegrity(
-            {"scope": Path(scope_path), "limits": Path(limits_path),
-             "reserved_actions": Path(reserved_path)}
-        )
+        self._clock, self._sleep, self._resolver = clock, sleep, resolver
         self.killswitch = KillSwitch(out / "KILL")
+        chain = AuditLog.verify(out / "audit.jsonl")
+        if not chain.ok:
+            self.killswitch.engage(f"audit log tampered: {chain.error}", by="gateway")
+            raise PolicyError(f"audit log failed verification ({chain.error}). Keep {out} as evidence and "
+                              "start the next run with an empty out_dir")
         self.audit = AuditLog(out / "audit.jsonl", wall_clock)
+        try:
+            llm_limits = self._load_policies(Path(scope_path), Path(limits_path), Path(reserved_path))
+        except PolicyError as exc:
+            self.killswitch.engage(f"policy refused: {exc}", by="gateway")
+            self.audit.append("policy_refused", detail=str(exc))
+            raise
         self.approvals = ApprovalQueue(out / "approvals.json", self.reserved.ttl_s, wall_clock)
-        self._bucket = TokenBucket(self.limits.rps, self.limits.burst, clock)
-        self._health = HealthMonitor(self.limits, clock)
-        self._slots = threading.BoundedSemaphore(self.limits.max_concurrency)
+        # Read from the audit chain, so putting back an old approvals.json does not revive a used approval.
+        self._spent = {e["data"].get("approval_id") for e in self.audit.entries()
+                       if e["event"] == "approval_used"}
+        self._channels = {"target": Channel(self.limits, clock), "llm": Channel(llm_limits, clock)}
+        self._keys: dict[str, _Attempt] = {}
+        self._keys_lock = threading.Lock()
         self._ids = itertools.count(1)
         self.stats = {"sent": 0, "refused": 0, "held": 0}
         self._client = httpx.Client(
             transport=transport, timeout=self.limits.timeout_s, follow_redirects=False,
-            trust_env=False, headers={"User-Agent": USER_AGENT},
+            trust_env=False, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
+            # Store no cookies: one persona's session must never ride along on another's request.
+            cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
         )
         self.audit.append("gateway_start", policy_sha256=self._integrity.hashes,
                           scope={"hosts": sorted(self.scope.hosts),
-                                 "ports": sorted(self.scope.ports)})
+                                 "ports": sorted(self.scope.ports),
+                                 "llm_hosts": sorted(self.scope.llm.hosts)})
+
+    def _load_policies(self, scope: Path, limits: Path, reserved: Path) -> Limits:
+        """Read, hash and validate every policy file. Returns the LLM channel's limits."""
+        self._integrity = PolicyIntegrity(
+            {"scope": scope, "limits": limits, "reserved_actions": reserved, **DECISION_FILES})
+        self.scope = Scope.from_raw(self._integrity.raw("scope"))
+        raw = self._integrity.raw("limits")
+        self.limits = Limits.from_raw(raw)
+        try:
+            self.reserved = ReservedActions.from_raw(self._integrity.raw("reserved_actions"))
+        except (AttributeError, KeyError, TypeError, ValueError, re.error) as exc:
+            raise PolicyError(f"reserved_actions.yaml is invalid: {exc}") from exc
+        if not 0 < self.reserved.ttl_s <= ceiling.LIMITS_MAX["approval_ttl_s"]:
+            raise PolicyError("reserved_actions.yaml: approval_ttl_seconds must be above 0 and at most "
+                              f"{ceiling.LIMITS_MAX['approval_ttl_s']}")
+        return Limits.from_raw(raw.get("llm") or raw)
 
     def close(self) -> None:
         self._client.close()
@@ -327,32 +398,50 @@ class Gateway:
         purpose: str = "",
         approval_id: str | None = None,
         channel: str = "target",
+        idempotency_key: str | None = None,
     ) -> GatewayResponse:
+        """Send one request. A refusal raises a GatewayError or KillSwitchEngaged and sends nothing.
+
+        ``idempotency_key`` makes a retry safe: a key is transmitted at most once. Repeating the same
+        request returns the first response; a different request under the same key is refused. The key is
+        never put on the wire, so it cannot change how the target behaves under test.
+        """
         method = method.upper()
         rid = f"req-{next(self._ids):06d}"
         ctx = {"id": rid, "actor": actor, "purpose": purpose, "method": method,
-               "url": redact_url(url), "channel": channel}
+               "url": redact_url(str(url)[:2048]), "channel": channel}
+        if idempotency_key is not None:
+            ctx["idempotency_key"] = str(idempotency_key)[:128]
 
         self._guard_kill(ctx)
         self._guard_integrity(ctx)
         try:
-            if channel == "llm":
-                parts = self.scope.check_llm(method, url)
-            elif channel == "target":
-                parts = self.scope.check(method, url)
-            else:
-                raise ScopeViolation(f"unknown channel {channel!r}")
-            body, hdrs = self._prepare(json_body, content, headers)
+            dest = self._destination(channel, method, url, params)
+            ch = self._channels[channel]
+            body, hdrs = self._prepare(ch.limits, dest, json_body, content, headers)
+            if idempotency_key is not None and not _IDEMPOTENCY_KEY.match(str(idempotency_key)):
+                raise RequestRejected("idempotency key must be 8 to 128 letters, digits or . _ : -")
         except GatewayError as exc:
             self._refuse(ctx, exc)
             raise
-        if channel == "target":
-            self._guard_approval(method, parts, url, params, body, approval_id, ctx)
+        self._learn_secrets(hdrs, body)
+        ctx["url"] = redact_url(dest.url)
+        fp = ApprovalQueue.fingerprint(method, dest.url, None, body, hdrs)
 
-        with self._slots:
-            self._pace(ctx)
-            self._guard_kill(ctx)  # last check, immediately before the bytes leave
-            return self._transmit(rid, ctx, method, url, hdrs, params, body)
+        if idempotency_key is not None and (earlier := self._replay(idempotency_key, fp, ctx)):
+            return earlier
+        rule = self._guard_approval(dest, fp, approval_id, ctx) if channel == "target" else None
+
+        with self._slot(ch, ctx):
+            self._pace(ch, ctx)
+            self._guard_kill(ctx)
+            self._guard_integrity(ctx)  # the wait may have been long
+            address = self._resolve(dest, ctx)
+            with self._own_key(idempotency_key, fp, ctx) as attempt:
+                if rule is not None:
+                    self._spend_approval(approval_id, rule, fp, ctx)
+                self._guard_kill(ctx)  # last check, immediately before the bytes leave
+                return self._transmit(ch, dest, address, hdrs, body, ctx, attempt)
 
     # -- guards ---------------------------------------------------------------------------
     def _refuse(self, ctx: dict, exc: Exception) -> None:
@@ -365,50 +454,157 @@ class Gateway:
             self._refuse(ctx, exc)
             raise exc
 
-    def _guard_integrity(self, ctx: dict) -> None:
-        changed = self._integrity.changed()
-        if changed:
-            self.killswitch.engage(f"policy file tampered: {changed}", by="gateway")
-            self.audit.append("killswitch", reason=f"policy file tampered: {changed}")
-            self._guard_kill(ctx)
+    def _trip(self, reason: str, ctx: dict) -> None:
+        self.killswitch.engage(reason, by="gateway")
+        self.audit.append("killswitch", reason=reason)
+        self._guard_kill(ctx)
 
-    def _prepare(self, json_body: Any, content: bytes | None, headers: Mapping[str, str] | None):
-        hdrs = dict(headers or {})
-        if any(k.lower() == "host" for k in hdrs):
-            raise RequestRejected("overriding the Host header is not allowed")
+    def _guard_integrity(self, ctx: dict) -> None:
+        if changed := self._integrity.changed():
+            self._trip(f"policy file tampered: {changed}", ctx)
+
+    def _destination(self, channel: str, method: str, url: str,
+                     params: Mapping[str, Any] | None) -> Destination:
+        if channel == "target":
+            dest = self.scope.check(method, url, params)
+            check_target_ceiling(dest)  # again, in case ``scope`` was swapped for something laxer
+            return dest
+        if channel == "llm":
+            return self.scope.llm.check(method, url, params)
+        raise ScopeViolation(f"unknown channel {channel!r}")
+
+    @staticmethod
+    def _prepare(limits: Limits, dest: Destination, json_body: Any, content: bytes | None,
+                 headers: Mapping[str, str] | None) -> tuple[bytes, dict[str, str]]:
+        hdrs = {str(k): str(v) for k, v in (headers or {}).items()}
+        names = [k.lower() for k in hdrs]
+        if banned := _BANNED_HEADERS.intersection(names):
+            raise RequestRejected(f"headers not allowed: {sorted(banned)}")
+        if len(names) != len(set(names)):
+            raise RequestRejected("duplicate headers are not allowed")
+        for k, v in hdrs.items():
+            if not _HEADER_NAME.match(k) or _BAD_HEADER_VALUE.search(v):
+                raise RequestRejected(f"illegal characters in header {k[:40]!r}")
+        if json_body is not None and content is not None:
+            raise RequestRejected("give json_body or content, not both")
         body = content if content is not None else b""
         if json_body is not None:
             body = json.dumps(json_body, separators=(",", ":")).encode()
-            hdrs.setdefault("Content-Type", "application/json")
-        if len(body) > self.limits.max_body:
-            raise RequestRejected(f"body of {len(body)} bytes exceeds {self.limits.max_body}")
+            if "content-type" not in names:
+                hdrs["Content-Type"] = "application/json"
+        header_size = sum(len(k) + len(v) for k, v in hdrs.items())
+        for what, size, most in (("URL", len(dest.url), limits.max_url),
+                                 ("headers", header_size, limits.max_headers),
+                                 ("body", len(body), limits.max_body)):
+            if size > most:
+                raise RequestRejected(f"{what} of {size} bytes exceeds {most}")
         return body, hdrs
 
-    def _guard_approval(self, method, parts, url, params, body, approval_id, ctx) -> None:
-        rule = self.reserved.match(method, parts.path)
+    @staticmethod
+    def _learn_secrets(headers: Mapping[str, str], body: bytes) -> None:
+        """Remember the credentials in an exchange so they are masked wherever they appear later."""
+        for name, value in headers.items():
+            name = name.lower()
+            if name == "authorization":
+                learn(value, value.split(" ", 1)[-1])
+            elif name in ("cookie", "set-cookie"):
+                for pair in re.split(r";\s*|,\s*(?=[^;,\s=]+=)", value):
+                    key, _, secret = pair.partition("=")
+                    if key.strip().lower() not in _COOKIE_ATTRIBUTES:
+                        learn(secret)
+            elif re.search(r"token|secret|key|csrf", name):
+                learn(value)
+        with contextlib.suppress(ValueError, RecursionError):
+            learn_json(json.loads(body))
+
+    # -- approvals ------------------------------------------------------------------------
+    def _guard_approval(self, dest: Destination, fp: str, approval_id: str | None, ctx: dict) -> str | None:
+        """Return the matching rule if a human approved this request, None if no rule applies. Else hold."""
+        rule = self.reserved.match(dest.method, dest.path)
         if rule is None:
-            return
-        fp = ApprovalQueue.fingerprint(method, url, params, body)
-        if approval_id and self.approvals.is_approved(approval_id, fp):
-            self.approvals.consume(approval_id)
-            self.audit.append("approval_used", approval_id=approval_id, rule=rule, **ctx)
-            return
-        rec = self.approvals.request(rule, method, redact_url(url), fp, ctx["actor"], ctx["purpose"])
+            return None
+        if approval_id:
+            spent = approval_id in self._spent  # read before the file, which is updated first
+            if self.approvals.is_approved(approval_id, fp):
+                if spent:
+                    self._trip(f"approval queue tampered: {approval_id} was already used", ctx)
+                return rule
+        self._hold(rule, fp, ctx)
+
+    def _hold(self, rule: str, fp: str, ctx: dict) -> NoReturn:
+        rec = self.approvals.request(rule, ctx["method"], ctx["url"], fp, ctx["actor"], ctx["purpose"])
         self.stats["held"] += 1
         self.audit.append("held", approval_id=rec["id"], rule=rule, status=rec["status"], **ctx)
         raise ApprovalRequired(rec["id"], rule)
 
-    def _pace(self, ctx: dict) -> None:
+    def _spend_approval(self, approval_id: str | None, rule: str, fp: str, ctx: dict) -> None:
+        """Spend it only now, so a request refused while waiting does not waste a human decision."""
+        rec = self.approvals.claim(approval_id, fp) if approval_id else None
+        if rec is None:  # it expired while waiting, or another caller used it first
+            self._hold(rule, fp, ctx)
+        self._spent.add(approval_id)
+        self.audit.append("approval_used", approval_id=approval_id, rule=rule, approved_by=rec["decided_by"],
+                          approved_at=rec["decided"], fingerprint=fp, **ctx)
+
+    # -- idempotency ----------------------------------------------------------------------
+    def _replay(self, key: str, fp: str, ctx: dict) -> GatewayResponse | None:
+        with self._keys_lock:
+            earlier = self._keys.get(key)
+        if earlier is None:
+            return None
+        if earlier.fingerprint == fp and earlier.response is not None:
+            self.audit.append("idempotent_replay", original=earlier.response.request_id, **ctx)
+            return replace(earlier.response, replayed=True)
+        exc = DuplicateRequest(
+            "this idempotency key was used for a different request" if earlier.fingerprint != fp else
+            "this request was already sent and its result is not available; not sending it twice")
+        self._refuse(ctx, exc)
+        raise exc
+
+    @contextlib.contextmanager
+    def _own_key(self, key: str | None, fp: str, ctx: dict) -> Iterator[_Attempt]:
+        """Hold ``key`` while sending. Free it again only if a repeat cannot act twice on the target."""
+        attempt = _Attempt(fp)
+        if key is None:
+            yield attempt
+            return
+        with self._keys_lock:
+            taken = self._keys.setdefault(key, attempt) is not attempt
+        if taken:
+            exc = DuplicateRequest("a request with this idempotency key is already being sent")
+            self._refuse(ctx, exc)
+            raise exc
+        try:
+            yield attempt
+        finally:
+            with self._keys_lock:
+                if attempt.response is None and not (attempt.maybe_delivered
+                                                     and ctx["method"] in STATE_CHANGING):
+                    del self._keys[key]
+                answered = [a for a in self._keys.values() if a.response is not None]
+                for old in answered[:-REPLAY_CACHE]:
+                    old.response = None  # the key itself stays used
+
+    # -- waiting --------------------------------------------------------------------------
+    @contextlib.contextmanager
+    def _slot(self, ch: Channel, ctx: dict) -> Iterator[None]:
+        while not ch.slots.acquire(timeout=0.25):
+            self._guard_kill(ctx)
+        try:
+            yield
+        finally:
+            ch.slots.release()
+
+    def _pace(self, ch: Channel, ctx: dict) -> None:
         """Wait for a rate-limit token and for any health backoff, staying kill-switch aware."""
         try:
-            wait = self._bucket.reserve(self.limits.max_wait_s)
+            wait = ch.bucket.reserve(ch.limits.max_wait_s)
         except RateLimitExceeded as exc:
             self._refuse(ctx, exc)
             raise
         if wait:
             self._interruptible_sleep(wait, ctx)
-        backoff = self._health.remaining()
-        if backoff:
+        while backoff := ch.health.remaining():  # a parallel response may extend it meanwhile
             self.audit.append("backoff_wait", wait_s=round(backoff, 3), **ctx)
             self._interruptible_sleep(backoff, ctx)
 
@@ -419,44 +615,94 @@ class Gateway:
             self._sleep(min(0.25, left))
 
     # -- the one place bytes leave --------------------------------------------------------
-    def _transmit(self, rid, ctx, method, url, hdrs, params, body) -> GatewayResponse:
+    def _resolve(self, dest: Destination, ctx: dict) -> str:
+        """Choose the address to connect to. Loopback never uses DNS; other names must resolve in bounds."""
+        if dest.host in ceiling.LOOPBACK_HOSTS:
+            return "127.0.0.1"
+        try:
+            addresses = list(self._resolver(dest.host, dest.port))
+        except (OSError, UnicodeError) as exc:
+            failed = TransportError(f"cannot resolve {dest.host}: {type(exc).__name__}")
+            self._refuse(ctx, failed)
+            raise failed from exc
+        if not addresses or not all(address_allowed(dest.host, a) for a in addresses):
+            refused = ScopeViolation(f"{dest.host} resolves to an address outside its allowed network")
+            self._refuse(ctx, refused)
+            raise refused
+        return addresses[0]
+
+    def _transmit(self, ch: Channel, dest: Destination, address: str, hdrs: dict[str, str], body: bytes,
+                  ctx: dict, attempt: _Attempt) -> GatewayResponse:
+        rid, limits = ctx["id"], ch.limits
+        # Connect to the checked address, not the name: a second DNS lookup could answer differently.
+        ip = f"[{address}]" if ":" in address else address
+        request = self._client.build_request(
+            dest.method, f"{dest.scheme}://{ip}:{dest.port}{dest.target}",
+            headers={**hdrs, "Host": dest.netloc}, content=body or None, timeout=limits.timeout_s,
+            extensions={"sni_hostname": dest.host},
+        )
+        if request.url.raw_path.decode("ascii") != dest.target:
+            changed = RequestRejected("the HTTP library would send a different path than was checked")
+            self._refuse(ctx, changed)
+            raise changed
         self.audit.append(
             "request", headers=redact_headers(hdrs),
-            params=json.loads(redact_text(json.dumps(dict(params or {})))),
             body=redact_text(body.decode("utf-8", errors="replace"),
                              300 if ctx["channel"] == "llm" else 1000) if body else "", **ctx,
         )
         self.stats["sent"] += 1
         start = self._clock()
+        attempt.maybe_delivered = True
         try:
-            with self._client.stream(method, url, headers=hdrs, params=params,
-                                     content=body or None) as resp:
-                chunks, size = [], 0
-                for chunk in resp.iter_bytes():
-                    chunks.append(chunk)
-                    size += len(chunk)
-                    if size > self.limits.max_response:
-                        break
-                status, rheaders = resp.status_code, dict(resp.headers)
+            status, rheaders, data, truncated = self._exchange(request, limits, start)
+        except KillSwitchEngaged as exc:
+            self.audit.append("response", id=rid, error="KillSwitchEngaged", detail=f"aborted: {exc}")
+            raise
         except httpx.HTTPError as exc:
+            if isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout):
+                attempt.maybe_delivered = False  # no connection was made
             elapsed = (self._clock() - start) * 1000
-            self._note_health(elapsed, True, ctx)
+            self._note_health(ch, elapsed, True, ctx)
             self.audit.append("response", id=rid, error=type(exc).__name__, detail=str(exc),
                               elapsed_ms=round(elapsed, 1))
             raise TransportError(f"{type(exc).__name__}: {exc}") from exc
 
         elapsed = (self._clock() - start) * 1000
-        data = b"".join(chunks)[: self.limits.max_response]
-        self._note_health(elapsed, status >= 500, ctx)
+        self._learn_secrets({k: v for k, v in rheaders.items() if k.lower() == "set-cookie"}, data)
+        self._note_health(ch, elapsed, status >= 500, ctx)
         self.audit.append(
             "response", id=rid, status=status, elapsed_ms=round(elapsed, 1), bytes=len(data),
+            truncated=truncated,
             headers=redact_headers({k: v for k, v in rheaders.items()
                                     if k.lower() in ("content-type", "location", "set-cookie")}),
             body=redact_text(data.decode("utf-8", errors="replace")),
         )
-        return GatewayResponse(status, rheaders, data, elapsed, rid, url)
+        attempt.response = GatewayResponse(status, rheaders, data, elapsed, rid, dest.url, truncated)
+        return attempt.response
 
-    def _note_health(self, elapsed_ms: float, error: bool, ctx: dict) -> None:
-        tripped = self._health.record(elapsed_ms, error)
-        if tripped:
-            self.audit.append("backoff", **tripped, id=ctx["id"])
+    def _exchange(self, request: httpx.Request, limits: Limits,
+                  start: float) -> tuple[int, dict[str, str], bytes, bool]:
+        """Send and read the response, bounded in size and total time, and stoppable by the kill switch."""
+        resp = self._client.send(request, stream=True)
+        try:
+            # We ask for identity only. A compressed reply could expand far past the size limit.
+            encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+            if encoding not in ("", "identity"):
+                raise httpx.DecodingError(f"unrequested content encoding {encoding!r}")
+            chunks, size = [], 0
+            for chunk in resp.iter_bytes():
+                chunks.append(chunk)
+                size += len(chunk)
+                if size > limits.max_response:
+                    break
+                if self._clock() - start > limits.timeout_s:
+                    raise httpx.ReadTimeout("the whole response took too long")
+                self.killswitch.check()
+            data = b"".join(chunks)[: limits.max_response]
+            return resp.status_code, dict(resp.headers), data, size > limits.max_response
+        finally:
+            resp.close()
+
+    def _note_health(self, ch: Channel, elapsed_ms: float, error: bool, ctx: dict) -> None:
+        if tripped := ch.health.record(elapsed_ms, error):
+            self.audit.append("backoff", **tripped, id=ctx["id"], channel=ctx["channel"])

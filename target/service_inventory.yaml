@@ -1,0 +1,33 @@
+# Synthetic service, DNS and certificate inventory for the local target. A fixture, not a scan:
+# Preflight never resolves these names or fetches these certificates. Reserved test domains only.
+services:
+  - name: waypoint-api
+    owner: bookings-team
+    environment: local
+    path_prefixes: [/api/v1, /static, /]
+  - name: waypoint-legacy
+    owner: bookings-team
+    environment: local
+    path_prefixes: [/api/v0]
+  - name: waypoint-internal
+    owner: platform-team
+    environment: local
+    path_prefixes: [/internal, /_deploy, /_version, /_fixtures, /_mail]
+  - name: supplier-callbacks
+    owner: supplier-integrations
+    environment: local
+    path_prefixes: [/webhooks]
+dns:
+  - {name: api.waypoint.test, type: A, value: 127.0.0.1, service: waypoint-api}
+  - {name: legacy.waypoint.test, type: CNAME, value: api.waypoint.test, service: waypoint-legacy}
+  - {name: internal.waypoint.test, type: A, value: 127.0.0.1, service: waypoint-internal}
+  - {name: hooks.waypoint.test, type: A, value: 127.0.0.1, service: supplier-callbacks}
+certificates:
+  - subject: api.waypoint.test
+    sans: [api.waypoint.test, legacy.waypoint.test, hooks.waypoint.test]
+    issuer: Synthetic Test CA
+    not_after: 2027-06-30
+  - subject: internal.waypoint.test
+    sans: [internal.waypoint.test]
+    issuer: Synthetic Test CA
+    not_after: 2026-12-31

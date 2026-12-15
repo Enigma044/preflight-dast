@@ -1,23 +1,34 @@
-"""In-memory world for the synthetic target: tenants, users, customers, bookings, hotels.
+"""In-memory world for the synthetic target: tenants, users, customers, bookings, hotels, plus the
+identity state (credentials, sessions, reset and email-change tokens, synthetic mail, wallets, PNRs).
 
-All data is fake: .test e-mail domains, invented names, made-up passport numbers.
+All data is fake: .test e-mail domains, invented names, made-up passport numbers, no real money.
+``World.reset`` rebuilds the same state every time; ``World.digest`` proves it.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import hmac
+import json
 import sqlite3
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import asdict, dataclass
 
-PASSWORD = "Test-Pass-1!"  # shared by every synthetic account
+PASSWORD = "Test-Pass-1!"  # shared by the six original accounts
 SUPPLIER_SECRET = b"synthetic-supplier-webhook-key"
 DEPLOY_TOKEN = "synthetic-deploy-token"
+FIXTURE_TOKEN = "synthetic-fixture-token"  # test harness only; the agent's gateway refuses /_fixtures
+MAIL_SECRET = b"synthetic-mailbox-key-secret"
+PERSONA_SECRET = b"synthetic-persona-password-secret"
 ROLES = ("admin", "agent", "sub_agent")
+VICTIMS = 60  # disposable identity-test accounts in Agency_Alpha that own nothing
+PBKDF2_ITERATIONS = 20000  # overwritten from identity.yaml by target.identity
 
 TENANTS = {
-    "T1": {"name": "Acme Travels", "markup_pct": 8.0},
-    "T2": {"name": "Beta Voyages", "markup_pct": 6.0},
+    "T1": {"name": "Agency_Alpha", "markup_pct": 8.0},
+    "T2": {"name": "Agency_Beta", "markup_pct": 6.0},
 }
 
 HOTELS = [
@@ -40,6 +51,32 @@ def pw_hash(password: str) -> str:
     return hashlib.sha256(password.encode()).hexdigest()
 
 
+def victim_email(n: int) -> str:
+    return f"victim-{n:02d}@acme.test"
+
+
+ATTACKER_EMAIL = "attacker@beta.test"
+
+
+def persona_password(email: str) -> str:
+    """Deterministic per-account password for the identity personas (not guessable from the email)."""
+    return "Pw-" + hmac.new(PERSONA_SECRET, email.encode(), hashlib.sha256).hexdigest()[:16] + "!"
+
+
+def mailbox_key(address: str) -> str:
+    """Key for one synthetic mailbox. Each address has its own; knowing one opens no other."""
+    return hmac.new(MAIL_SECRET, address.lower().encode(), hashlib.sha256).hexdigest()[:32]
+
+
+@functools.lru_cache(maxsize=512)
+def password_digest(password: str, salt: str, iterations: int) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), iterations).hex()
+
+
+def credential(uid: str, password: str) -> str:
+    return password_digest(password, "salt:" + uid, PBKDF2_ITERATIONS)
+
+
 @dataclass
 class User:
     id: str
@@ -48,6 +85,19 @@ class User:
     tenant_id: str
     role: str
     phone: str = ""
+
+
+@dataclass
+class Session:
+    """A server-side session. The same id works as a bearer token and as the session cookie."""
+
+    id: str
+    uid: str
+    created: float
+    expires: float
+    auth_at: float
+    csrf: str
+    stepped_up_at: float | None = None
 
 
 class World:
@@ -65,8 +115,24 @@ class World:
             ("u6", "sub@beta.test", "Bina Sub", "T2", "sub_agent"),
         ]:
             self.users[uid] = User(uid, email, name, tenant, role, "+91-00000-0000" + uid[1])
-        self.tokens: dict[str, tuple[str, float]] = {}
+        passwords = {uid: PASSWORD for uid in self.users}
+        for n in range(1, VICTIMS + 1):  # identity personas: no bookings, no customers
+            uid = f"v{n:02d}"
+            self.users[uid] = User(uid, victim_email(n), f"Victim {n:02d}", "T1", "agent")
+            passwords[uid] = persona_password(victim_email(n))
+        self.users["a1"] = User("a1", ATTACKER_EMAIL, "Attacker Persona", "T2", "agent")
+        passwords["a1"] = persona_password(ATTACKER_EMAIL)
+        self.credentials: dict[str, str] = {uid: credential(uid, pw) for uid, pw in passwords.items()}
+        self.sessions: dict[str, Session] = {}
         self.failed_logins: dict[str, tuple[int, float]] = {}
+        self.reset_tokens: dict[str, dict] = {}  # sha256(token) -> record
+        self.email_changes: dict[str, dict] = {}  # sha256(token) -> record
+        self.mail: list[dict] = []
+        self.clock_offset = 0.0  # tests move identity time forward; reset puts it back
+        self.wallets: dict[str, dict] = {
+            "T1": dict(tenant_id="T1", currency="INR", balance=250000.0, credit_limit=500000.0),
+            "T2": dict(tenant_id="T2", currency="INR", balance=180000.0, credit_limit=300000.0),
+        }
         self.customers: dict[str, dict] = {
             "C1": dict(id="C1", tenant_id="T1", name="Ravi Kumar", email="ravi@cust.test",
                        phone="+91-11111-0001", passport_no="ZX1234501", dob="1985-03-14"),
@@ -81,14 +147,36 @@ class World:
         self.bookings: dict[str, dict] = {}
         self.invoices: dict[str, dict] = {}
         self.refunds: list[dict] = []
-        self._seq = {"booking": 3000, "hold": 0, "customer": 100, "ticket": 0, "refund": 0}
+        self._seq = {"booking": 3000, "hold": 0, "customer": 100, "ticket": 0, "refund": 0,
+                     "mail": 0, "reset": 482910}
         self._seed_bookings()
+        self.pnrs: dict[str, dict] = {
+            "PNR-1002": dict(pnr="PNR-1002", booking_id="BK-1002", tenant_id="T1", passenger="Meera Shah",
+                           segments=[{"from": "DEL", "to": "JAI", "date": "2026-12-20"}]),
+            "PNR-2002": dict(pnr="PNR-2002", booking_id="BK-2002", tenant_id="T2", passenger="Lina Park",
+                           segments=[{"from": "BOM", "to": "DXB", "date": "2026-12-22"}]),
+        }
         self.db = self._build_db()
         self.db_lock = threading.Lock()
 
     def next(self, kind: str) -> int:
         self._seq[kind] += 1
         return self._seq[kind]
+
+    def now(self) -> float:
+        return time.time() + self.clock_offset
+
+    def digest(self) -> str:
+        """Hash of every deterministic piece of state. Two fresh resets give the same digest."""
+        state = {
+            "users": {k: asdict(v) for k, v in self.users.items()}, "credentials": self.credentials,
+            "customers": self.customers, "bookings": self.bookings, "invoices": self.invoices,
+            "holds": self.holds, "refunds": self.refunds, "seq": self._seq, "wallets": self.wallets,
+            "pnrs": self.pnrs, "sessions": sorted(self.sessions), "mail": self.mail,
+            "reset_tokens": self.reset_tokens, "email_changes": self.email_changes,
+            "failed_logins": self.failed_logins, "clock_offset": self.clock_offset,
+        }
+        return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
 
     def _seed_bookings(self) -> None:
         for bid, tenant, cust, user, hotel, status, total in [

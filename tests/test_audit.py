@@ -44,3 +44,46 @@ def test_redaction():
     assert "hunter2" not in redact_text("user=a&password=hunter2")
     assert "s3cr3t" not in redact_url("http://127.0.0.1:8000/x?token=s3cr3t&q=1")
     assert json.loads(redact_text('{"token":"t","q":1}'))["token"] == "[REDACTED]"
+
+
+def _filled(tmp_path, n=6):
+    log = AuditLog(tmp_path / "audit.jsonl")
+    for i in range(n):
+        log.append("e", i=i)
+    return log, log.path, log.path.read_text().splitlines(keepends=True)
+
+
+def test_cut_replaced_or_deleted_log_is_detected(tmp_path):
+    log, p, lines = _filled(tmp_path)
+    p.write_text("".join(lines[:3]))  # the rest is still a valid chain
+    v = AuditLog.verify(p)
+    assert not v.ok and "cut or replaced" in v.error
+    p.unlink()
+    assert not AuditLog.verify(p).ok
+
+    other = tmp_path / "other"
+    other.mkdir()
+    _filled(other, 9)
+    p.write_text((other / "audit.jsonl").read_text())  # a different, self-consistent log
+    assert not AuditLog.verify(p).ok
+
+
+def test_running_process_notices_even_if_the_head_file_is_forged_too(tmp_path):
+    log, p, lines = _filled(tmp_path)
+    p.write_text("".join(lines[:3]))
+    entry = json.loads(lines[2])
+    (tmp_path / "audit.jsonl.head").write_text(json.dumps({"seq": 3, "hash": entry["hash"]}))
+    assert AuditLog.verify(p).ok  # both files agree, so the files alone cannot show it
+    assert not AuditLog.verify(p, expected_head=log.head).ok
+
+
+def test_crash_between_log_and_head_write_is_not_called_tampering(tmp_path):
+    log, p, lines = _filled(tmp_path)
+    (tmp_path / "audit.jsonl.head").write_text(json.dumps({"seq": 5, "hash": json.loads(lines[4])["hash"]}))
+    assert AuditLog.verify(p).ok
+
+
+def test_unreadable_head_file_fails_verification(tmp_path):
+    log, p, _ = _filled(tmp_path)
+    (tmp_path / "audit.jsonl.head").write_text("{}")
+    assert not AuditLog.verify(p).ok

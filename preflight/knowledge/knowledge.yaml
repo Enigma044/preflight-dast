@@ -1,0 +1,61 @@
+# Knowledge graph policy. Integrity-checked with the other decision files: a change mid-run trips
+# the kill switch. Code reads it, validates it strictly, and refuses anything unknown.
+
+# How much active discovery may send per run. Only read-only methods, always through the gateway.
+discovery:
+  crawl:
+    max_requests_per_persona: 12   # logins included
+    max_ids_per_template: 2        # ids a persona follows from its own responses
+  introspection:
+    max_requests: 60
+    methods: [OPTIONS]             # learns allowed methods from the Allow header; never sends them
+    anonymous_get: true            # a GET with no credentials shows whether a read needs a login
+  # When the active sources run. Later deploys carry the last active evidence forward.
+  active_on: first_deploy          # first_deploy | every_deploy | never
+
+# Business workflows, in order. A step maps to every endpoint whose method and templated path match.
+workflows:
+  booking_lifecycle:
+    title: Search -> Hold -> Book -> Pay -> Cancel -> Refund
+    steps:
+      - {name: search, method: GET, path: '^/api/v\d+/search$'}
+      - {name: hold, method: POST, path: '^/api/v\d+/holds$'}
+      - {name: book, method: POST, path: '^/api/v\d+/bookings$'}
+      - {name: pay, method: POST, path: '^/api/v\d+/bookings/\{[a-z_]+\}/pay$'}
+      - {name: cancel, method: POST, path: '^/api/v\d+/bookings/\{[a-z_]+\}/cancel$'}
+      - {name: refund, method: POST, path: '^/api/v\d+/bookings/\{[a-z_]+\}/refunds$'}
+  password_reset:
+    title: Request -> Confirm
+    steps:
+      - {name: request, method: POST, path: '^/api/v\d+/auth/password-reset/request$'}
+      - {name: confirm, method: POST, path: '^/api/v\d+/auth/password-reset/confirm$'}
+  email_change:
+    title: Step-up -> Change -> Confirm
+    steps:
+      - {name: step_up, method: POST, path: '^/api/v\d+/auth/step-up$'}
+      - {name: change, method: PATCH, path: '^/api/v\d+/agency/profile/email$'}
+      - {name: confirm, method: POST, path: '^/api/v\d+/agency/profile/email/confirm$'}
+
+# Where a catalogued invariant can apply. Conditions inside one selector all have to hold; any one
+# selector in the list is enough. These are candidates for people to confirm, never findings.
+applicability:
+  INV-01:
+    - {steps: [booking_lifecycle.refund]}
+  INV-02:
+    - {methods: [GET], path_param: true, response_fields_any: [tenant_id]}
+  INV-03:
+    - {role_split: true}
+    - {path: '/admin/'}
+  INV-04:
+    - {steps: [booking_lifecycle.book, booking_lifecycle.pay]}
+  INV-05:
+    - {steps: [booking_lifecycle.refund]}
+  INV-06:
+    - {steps: [booking_lifecycle.pay, booking_lifecycle.cancel, booking_lifecycle.refund]}
+    - {methods: [POST], path: '/ticket$'}
+  INV-07:
+    - {methods: [POST, PUT, PATCH, DELETE], path_param: true, path: '/bookings/'}
+  INV-08:
+    - methods: [GET]
+      response_fields_any: [passport_no, dob, supplier_cost, internal_margin, password, secret, api_key,
+                            jwt_secret, deploy_token, supplier_webhook_key]

@@ -2,7 +2,6 @@
 
 import json
 import re
-import socket
 import threading
 import time
 from pathlib import Path
@@ -37,11 +36,9 @@ VULNERABLE = {"INV-01": "finding", "INV-02": "finding", "INV-03": "finding", "IN
 @pytest.fixture(scope="module")
 def live(tmp_path_factory):
     d = tmp_path_factory.mktemp("live")
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    from tests.conftest import SAFETY
+    from tests.conftest import SAFETY, free_port
 
+    port = free_port()
     for name in ("scope.yaml", "limits.yaml", "reserved_actions.yaml"):
         text = (SAFETY / name).read_text()
         text = re.sub(r"- 8000", f"- {port}", text).replace("requests_per_second: 5",

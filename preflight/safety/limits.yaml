@@ -13,7 +13,26 @@ health:
   backoff_multiplier: 2
   recover_after_healthy: 5
 request:
-  timeout_seconds: 10
+  timeout_seconds: 10       # per network step, and for the whole response
+  max_url_bytes: 2048
+  max_header_bytes: 16384
   max_body_bytes: 65536
   max_response_bytes: 1048576
   max_concurrency: 2
+# The LLM channel has its own bucket and health state, so a slow model never slows target checks (or the
+# other way round). Upper bounds for every value here are fixed in ceiling.py.
+llm:
+  rate_limit:
+    requests_per_second: 1
+    burst: 4
+    max_wait_seconds: 60
+  health:
+    min_samples: 3
+    p90_latency_ms: 60000
+    error_rate: 0.6
+    backoff_initial_seconds: 2
+  request:
+    timeout_seconds: 60
+    max_body_bytes: 262144
+    max_response_bytes: 1048576
+    max_concurrency: 1

@@ -31,6 +31,7 @@ from preflight.triage.triage import triage
 
 from . import watcher
 from .config import Config
+from .knowledge import KnowledgeKeeper
 from .pipeline import Recon, build_map
 from .state import RunState
 
@@ -42,6 +43,7 @@ class Orchestrator:
         self.client = ApiClient(gateway, cfg.base_url, cfg.approval_wait_s, on_wait=self._on_wait)
         self.rulebook = Rulebook(cfg.out_dir / "rulebook.json")
         self.tickets = TicketStore(cfg.out_dir)
+        self.knowledge = KnowledgeKeeper(cfg, self.client)
         self.plans: dict[str, CheckPlan] = {}
         self.recon: Recon | None = None
         self.ctx: CheckContext | None = None
@@ -75,7 +77,7 @@ class Orchestrator:
                     self.gw.scope.check(e["data"]["method"], e["data"]["url"])
                 except ScopeViolation:
                     out_of_scope += 1
-        ver = AuditLog.verify(path)
+        ver = AuditLog.verify(path, expected_head=self.gw.audit.head)
         return {"requests_sent": self.gw.stats["sent"], "refused": self.gw.stats["refused"],
                 "held_for_approval": self.gw.stats["held"],
                 "approvals_used": sum(1 for e in events if e["event"] == "approval_used"),
@@ -133,6 +135,7 @@ class Orchestrator:
         for lab in self.recon.labels:
             counts[lab.label] = counts.get(lab.label, 0) + 1
         self._to("MAPPING", f"mapped {len(self.recon.labels)} endpoints: {counts}")
+        self._update_knowledge(active=False)
         self.ctx = self._context()
 
         self._to("PROPOSING", f"asking {self.llm.name} which catalogued invariants apply where")
@@ -158,6 +161,30 @@ class Orchestrator:
                              prompt_version=planned.prompt_version, plans=sorted(self.plans),
                              rejected=len(planned.rejected), unplanned=planned.unplanned)
         self._run_checks()
+        self._active_discovery()
+
+    def _update_knowledge(self, active: bool) -> None:
+        assert self.recon is not None and self.snapshot is not None
+        confirmed = [(c.id, c.method, c.endpoint) for c in self.rulebook.confirmed()]
+        graph = self.knowledge.update(self.recon, self.snapshot.version, self.snapshot.bundle, confirmed,
+                                      active)
+        last = graph.deployments[-1]
+        self.gw.audit.append("knowledge_graph", version=last["version"],
+                             active=active, nodes=len(graph.nodes), edges=len(graph.edges),
+                             added=len(last["added"]), removed=len(last["removed"]),
+                             changed=len(last["changed"]))
+        self.rs.set(knowledge=graph.summary())
+        self._to("MAPPING", f"knowledge graph {'with role crawl and introspection ' if active else ''}"
+                            f"for {last['version']}: {len(graph.nodes)} nodes, {len(graph.edges)} edges; "
+                            f"{len(last['added'])} added, {len(last['removed'])} removed, "
+                            f"{len(last['changed'])} changed since the last deploy")
+
+    def _active_discovery(self) -> None:
+        """Read-only role crawl and route introspection, after the checks so proofs are not delayed."""
+        if self.knowledge.active_due():
+            self._to("MAPPING", "discovering per role: crawling as each persona and introspecting routes "
+                                "(GET and OPTIONS only)")
+            self._update_knowledge(active=True)
 
     def _await_confirmation(self) -> None:
         self._to("AWAITING_CONFIRM", "waiting for a human to confirm the proposed invariants")
@@ -194,7 +221,9 @@ class Orchestrator:
         while time.monotonic() < deadline:
             self.gw.killswitch.check()
             snap = watcher.poll(self.client)
-            if snap.changed_from(self.snapshot):
+            # A poll reads the version and the bundle separately, so a deploy landing in between gives a
+            # torn snapshot (old version, new bundle). Accept a change only when a second poll agrees.
+            if snap.changed_from(self.snapshot) and watcher.poll(self.client) == snap:
                 return snap
             time.sleep(self.cfg.poll_s)
         return None
@@ -210,6 +239,7 @@ class Orchestrator:
         new = sorted(self.recon.amap.keys() - previous)
         self._to("MAPPING", f"{len(new)} new endpoints since the last map"
                             + (" (no new invariants run in the MVP)" if new else ""))
+        self._update_knowledge(active=False)
         self.ctx = self._context()
         self._to("RETESTING", f"re-running the stored reproduction for {len(self.tickets.open_tickets())} "
                               "open tickets")
@@ -218,6 +248,7 @@ class Orchestrator:
             self._to("RETESTING", f"{t['id']}: {result}")
         if self.cfg.post_fix_sweep:
             self._sweep()
+        self._active_discovery()
         left = len(self.tickets.open_tickets())
         self._to("DONE", f"{len(self.tickets.all()) - left} of {len(self.tickets.all())} tickets resolved"
                          f"; {left} still open")

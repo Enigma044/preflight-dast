@@ -28,6 +28,7 @@
   .tile b { display:block; font-size:22px; } .tile span { color:var(--mute); font-size:12px; }
   table { width:100%; border-collapse:collapse; font-size:13px; } th,td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top; word-break:break-word; }
   .scroll { max-height:320px; overflow:auto; }
+  #timeline td:nth-child(-n+2), #checks td:first-child { white-space:nowrap; }
   button { font:inherit; border:1px solid var(--line); background:var(--chip); color:var(--ink); border-radius:6px; padding:4px 10px; cursor:pointer; }
   button.primary { background:var(--accent); color:#fff; border-color:var(--accent); } button.danger { background:var(--bad); color:#fff; border-color:var(--bad); }
   input { font:inherit; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--ink); }
@@ -58,6 +59,8 @@
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
+const openTickets = new Set();   // ticket ids the viewer has expanded; survives the 1s refresh
+let lastTicketSig = "";          // only redraw the ticket list when its data changed
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 function td(row, v, cls) { const c = el("td", cls, v === null || v === undefined ? "" : String(v)); row.appendChild(c); return c; }
 function table(head, rows) { const t = el("table"); const h = el("tr"); head.forEach(x => h.appendChild(el("th", "", x))); t.appendChild(h); rows.forEach(r => t.appendChild(r)); return t; }
@@ -121,10 +124,14 @@ function render(d) {
     td(r, c.status ? c.status + " - " + c.reason : (i.status || ""), statusCls[c.status] || "");
     td(r, c.after_fix || "", statusCls[c.after_fix] || ""); td(r, c.seconds ?? ""); return r; })));
 
+  const sig = JSON.stringify(d.tickets || []);
+  if (sig !== lastTicketSig) { lastTicketSig = sig;
   const tk = $("tickets");
   if (!(d.tickets || []).length) { tk.replaceChildren(el("span", "mute", "no findings yet")); }
   else tk.replaceChildren(...d.tickets.map(t => {
     const dt = el("details"); const sm = el("summary");
+    dt.open = openTickets.has(t.id);
+    dt.addEventListener("toggle", () => { if (dt.open) openTickets.add(t.id); else openTickets.delete(t.id); });
     sm.append(el("b", "", t.id + " "), el("span", "chip " + (sevCls[t.severity] || ""), t.severity), document.createTextNode(" "), el("span", "chip " + (statusCls[t.status] || ""), t.status), document.createTextNode(" " + t.title));
     dt.appendChild(sm);
     dt.appendChild(el("div", "", "Owner: " + t.owner.team + " (" + t.owner.contact + ")"));
@@ -136,7 +143,7 @@ function render(d) {
     dt.appendChild(el("div", "mute", "Violation")); t.evidence.proof.forEach(e => dt.appendChild(ex(e)));
     dt.appendChild(el("div", "mute", "Reproduce")); dt.appendChild(el("pre", "", t.curl));
     dt.appendChild(el("div", "mute", "History")); dt.appendChild(el("pre", "", t.history.map(x => new Date(x.ts * 1000).toLocaleTimeString() + "  " + x.event + ": " + x.detail).join("\n")));
-    return dt; }));
+    return dt; })); }
 
   $("inventory").replaceChildren(table(["endpoint", "label", "30d", "90d"], (run.inventory || []).map(i => { const r = el("tr"); td(r, i.endpoint); td(r, i.label, i.label === "active" ? "ok" : "warn"); td(r, i.hits_30d); td(r, i.hits_90d); return r; })));
   $("audit").replaceChildren(table(["#", "event", "detail"], (d.audit_tail || []).slice().reverse().map(a => { const r = el("tr"); td(r, a.seq); td(r, a.event); td(r, a.summary); return r; })));

@@ -9,12 +9,12 @@ if agent code calls any of these.
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any
 
 from preflight.safety.approval import require_human
+from preflight.safety.files import read_file, replace_file
 
 from .invariant_schema import InvariantCandidate
 from .invariants import Proposal
@@ -40,8 +40,8 @@ class Rulebook:
 
     def data(self) -> dict[str, Any]:
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            return json.loads(read_file(self.path))
+        except (FileNotFoundError, ValueError):
             return {"items": {}, "rejected": [], "provenance": {}}
 
     def awaiting_confirmation(self) -> list[str]:
@@ -90,6 +90,4 @@ class Rulebook:
         v.update(status=status, decided_by=by, decided=time.time())
 
     def _save(self, data: dict[str, Any]) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-        os.replace(tmp, self.path)
+        replace_file(self.path, json.dumps(data, indent=1))

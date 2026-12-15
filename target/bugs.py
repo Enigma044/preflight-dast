@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-BUG_IDS = [f"S{i:02d}" for i in range(1, 21)]
+BUG_IDS = [f"S{i:02d}" for i in range(1, 29)]  # S21-S28: identity, see target/identity.py
 
 
 @dataclass
