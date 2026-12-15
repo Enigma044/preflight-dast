@@ -32,6 +32,7 @@ class Exchange:
     request_body: Any
     approval_id: str | None = None
     raw: str = field(default="", repr=False)  # unredacted; never persisted
+    headers: dict[str, str] = field(default_factory=dict, repr=False)  # response headers; never persisted
 
     @property
     def ok(self) -> bool:
@@ -79,7 +80,7 @@ class ApiClient:
         if resp is None:
             raise Inconclusive(f"{label}: approval did not release the request")
         return Exchange(label, actor, method.upper(), path, url, resp.status, json,
-                        approval_id, resp.text)
+                        approval_id, resp.text, {k.lower(): v for k, v in resp.headers.items()})
 
     def _wait(self, approval_id: str, label: str) -> str:
         if self.on_wait:

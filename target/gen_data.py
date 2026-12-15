@@ -226,6 +226,28 @@ def journeys() -> dict:
                     "entries": entries}}
 
 
+def flat_routes(routes=None, prefix: str = "") -> list[tuple[str, str, str]]:
+    """(method, path, name) for every route, including routers added with ``include_router``.
+
+    FastAPI 0.141 keeps an included router as one entry (``original_router`` plus an include
+    context), so ``app.routes`` alone misses the identity routes.
+    """
+    out: list[tuple[str, str, str]] = []
+    for r in app.routes if routes is None else routes:
+        if hasattr(r, "original_router"):
+            ctx = getattr(r, "include_context", None)
+            out += flat_routes(r.original_router.routes, prefix + (getattr(ctx, "prefix", "") or ""))
+        elif hasattr(r, "methods"):
+            out += [(m, prefix + r.path, r.name) for m in r.methods - {"HEAD", "OPTIONS"}]
+    return sorted(set(out))
+
+
+def router_dump(version: str = "v1.0.0") -> dict:
+    """The route table the deploy pipeline publishes for a build: what the router declares."""
+    routes = flat_routes()
+    return {"version": version, "routes": [{"method": m, "path": p, "name": n} for m, p, n in routes]}
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     rnd = random.Random(20261119)
@@ -235,7 +257,8 @@ def main() -> None:
     for name, rows in (("access_30d.jsonl", recent), ("access_90d.jsonl", full)):
         (OUT / name).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     (OUT / "journeys.har").write_text(json.dumps(journeys(), indent=1), encoding="utf-8")
-    print(f"wrote {len(recent)} (30d) and {len(full)} (90d) log lines and journeys.har to {OUT}")
+    (OUT / "routes.json").write_text(json.dumps(router_dump(), indent=1), encoding="utf-8")
+    print(f"wrote {len(recent)} (30d) and {len(full)} (90d) log lines, journeys.har and routes.json to {OUT}")
 
 
 if __name__ == "__main__":

@@ -17,6 +17,16 @@ _ID_SEGMENT = re.compile(
 _PARAM = re.compile(r"\{[^}]+\}")
 
 
+def looks_like_id(value: str) -> bool:
+    """True for a value recon would template as a path id (``BK-1001``, ``C3``, ``u2``)."""
+    return bool(_ID_SEGMENT.match(value))
+
+
+def id_shape(value: str) -> str:
+    """``BK-1001`` -> ``BK-#``: ids of one kind share a shape, so a crawler can tell them apart."""
+    return re.sub(r"\d+", "#", value)
+
+
 def singular(word: str) -> str:
     word = word.lower()
     for suffix, rep in (("ies", "y"), ("ses", "s"), ("s", "")):

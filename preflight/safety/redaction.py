@@ -108,6 +108,11 @@ def scrub(text: str) -> str:
     return _KV.sub(lambda m: m.group(1) + REDACTED, _SHAPES.sub(REDACTED, text))
 
 
+def is_sensitive_key(name: str) -> bool:
+    """True for a field or header name whose value must never be stored (password, token ...)."""
+    return bool(_SENSITIVE_KEY.search(name))
+
+
 def redact_headers(headers: dict[str, Any]) -> dict[str, Any]:
     return {k: (REDACTED if _SENSITIVE_KEY.search(k) or k.lower() == "x-api-key" else scrub(str(v)))
             for k, v in headers.items()}

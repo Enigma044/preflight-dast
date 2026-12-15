@@ -125,6 +125,17 @@ def test_full_loop_deploy_to_auto_close(rig):
     assert {a["data"]["action"] for a in actions} == {"propose_invariants", "plan_checks"}
     assert all(a["data"]["prompt_version"] for a in actions)  # explainability: version logged
 
+    # the knowledge graph was built for both deploys and persisted
+    graph = json.loads((orch.cfg.out_dir / "knowledge_graph.json").read_text())
+    assert [d["version"] for d in graph["deployments"]] == ["v1.0.0", "v1.1.0"]
+    assert [d["active_discovery"] for d in graph["deployments"]] == [True, False]
+    assert graph["deployments"][1]["added"] == graph["deployments"][1]["removed"] == []
+    users = graph["nodes"]["endpoint:GET /api/v1/users"]
+    assert users["roles_denied"] == ["agent", "sub_agent"] and users["active_evidence_from"] == "v1.0.0"
+    assert graph["nodes"]["workflow:booking_lifecycle"]["observed"] is True
+    assert PASSWORD not in json.dumps(graph) and "@acme.test" not in json.dumps(graph)
+    events = [json.loads(x)["event"] for x in orch.gw.audit.path.read_text().splitlines()]
+    assert events.count("knowledge_graph") == 3  # v1 passive, v1 active, v1.1 passive
 
 
 def test_nothing_runs_until_a_human_confirms(rig):

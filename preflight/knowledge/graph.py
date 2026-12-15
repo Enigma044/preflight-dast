@@ -1,0 +1,219 @@
+"""The application knowledge graph: typed nodes and edges, persisted and merged across deployments.
+
+Node ids are ``<kind>:<name>``, for example ``endpoint:POST /api/v1/holds`` or ``role:admin``. The graph
+holds names, shapes and statuses. It never holds credentials, tokens, emails or body values.
+
+``merge`` folds the graph built for a new deployment into the stored one:
+
+* an endpoint keeps the version it was first seen in, and gets the current one as last seen;
+* an endpoint that disappears stays in the graph with ``present: false`` and ``removed_in``;
+* active evidence (role crawl, introspection) from an earlier deploy is carried forward for an
+  endpoint whose shape did not change, and says which deploy it came from;
+* the deployment list records what was added, removed or changed. Re-running the same version
+  replaces its entry, so a rerun is idempotent.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from preflight.safety.files import read_file, replace_file
+
+SCHEMA = 1
+NODE_KINDS = frozenset({"endpoint", "parameter", "role", "tenant", "persona", "auth", "workflow", "step",
+                        "invariant", "deployment", "service", "dns", "certificate"})
+EDGE_KINDS = frozenset({
+    "has_param", "requires", "can_call", "denied", "member_of", "has_role", "uses", "has_step",
+    "maps_to", "next", "applies_to", "introduced_in", "served_by", "points_to", "covers",
+})
+# Attributes that come from active discovery and may be carried to a later deploy.
+ACTIVE_ATTRS = ("allowed_methods", "needs_auth", "auth_basis", "anonymous_access", "anonymous_status",
+                "exists")
+ACTIVE_EDGES = frozenset({"can_call", "denied"})
+
+
+class GraphError(ValueError):
+    """A node or edge of an unknown kind, or an edge to a node that does not exist."""
+
+
+@dataclass
+class KnowledgeGraph:
+    nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    edges: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
+    deployments: list[dict[str, Any]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    # -- building ----------------------------------------------------------------------------
+    def node(self, kind: str, name: str, /, **attrs: Any) -> str:
+        if kind not in NODE_KINDS:
+            raise GraphError(f"unknown node kind {kind!r}")
+        nid = f"{kind}:{name}"
+        self.nodes.setdefault(nid, {"kind": kind, "name": name}).update(attrs)
+        return nid
+
+    def edge(self, src: str, kind: str, dst: str, /, **attrs: Any) -> None:
+        if kind not in EDGE_KINDS:
+            raise GraphError(f"unknown edge kind {kind!r}")
+        if src not in self.nodes or dst not in self.nodes:
+            raise GraphError(f"edge {kind} between unknown nodes {src!r} -> {dst!r}")
+        current = self.edges.setdefault((src, kind, dst), {})
+        for k, v in attrs.items():
+            if isinstance(v, list) and isinstance(current.get(k), list):
+                current[k] = sorted(set(current[k]) | set(v))
+            else:
+                current[k] = v
+
+    # -- reading -----------------------------------------------------------------------------
+    def of_kind(self, kind: str) -> dict[str, dict[str, Any]]:
+        return {k: v for k, v in self.nodes.items() if v["kind"] == kind}
+
+    def out(self, src: str, kind: str | None = None) -> list[tuple[str, dict[str, Any]]]:
+        return sorted((d, a) for (s, k, d), a in self.edges.items() if s == src and kind in (None, k))
+
+    def into(self, dst: str, kind: str | None = None) -> list[tuple[str, dict[str, Any]]]:
+        return sorted((s, a) for (s, k, d), a in self.edges.items() if d == dst and kind in (None, k))
+
+    def summary(self) -> dict[str, Any]:
+        kinds: dict[str, int] = {}
+        for n in self.nodes.values():
+            kinds[n["kind"]] = kinds.get(n["kind"], 0) + 1
+        return {"nodes": len(self.nodes), "edges": len(self.edges), "by_kind": dict(sorted(kinds.items())),
+                "workflows": {n["name"]: {"complete": n.get("complete"), "observed": n.get("observed")}
+                              for n in self.of_kind("workflow").values()},
+                "deployments": [d["version"] for d in self.deployments],
+                "last_diff": {k: self.deployments[-1][k] for k in ("added", "removed", "changed")}
+                if self.deployments else None}
+
+    # -- persistence ---------------------------------------------------------------------------
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema": SCHEMA, "deployments": self.deployments, "notes": self.notes,
+                "nodes": dict(sorted(self.nodes.items())),
+                "edges": [{"src": s, "kind": k, "dst": d, **a}
+                          for (s, k, d), a in sorted(self.edges.items())]}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> KnowledgeGraph:
+        if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+            found = data.get("schema") if isinstance(data, dict) else None
+            raise GraphError(f"unsupported graph schema {found!r}")
+        g = cls(deployments=list(data["deployments"]), notes=list(data.get("notes", [])))
+        for nid, attrs in data["nodes"].items():
+            if attrs.get("kind") not in NODE_KINDS or nid != f"{attrs['kind']}:{attrs['name']}":
+                raise GraphError(f"bad node {nid!r}")
+            g.nodes[nid] = dict(attrs)
+        for e in data["edges"]:
+            e = dict(e)
+            src, kind, dst = e.pop("src"), e.pop("kind"), e.pop("dst")
+            g.edge(src, kind, dst, **e)
+        return g
+
+    def save(self, path: Path | str) -> None:
+        replace_file(Path(path), json.dumps(self.to_dict(), indent=1, sort_keys=True) + "\n")
+
+    @classmethod
+    def load(cls, path: Path | str) -> KnowledgeGraph | None:
+        """The stored graph, or None when there is none. A damaged file starts a fresh history,
+        with a note saying why; it never stops the run."""
+        p = Path(path)
+        if not p.exists():
+            return None
+        try:
+            return cls.from_dict(json.loads(read_file(p)))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            fresh = cls()
+            fresh.notes.append(f"stored graph unreadable, history restarted: {type(exc).__name__}")
+            return fresh
+
+
+# ------------------------------------------------------------------------------------ merging
+def _params(g: KnowledgeGraph, nid: str) -> tuple:
+    return tuple(sorted((a["location"], a["param"], a["type"]) for d, _ in g.out(nid, "has_param")
+                        if (a := g.nodes[d])))
+
+
+def shape_hash(g: KnowledgeGraph, nid: str) -> str:
+    """What a deploy can change about an endpoint: its parameters, methods and login requirement."""
+    n = g.nodes[nid]
+    raw = json.dumps([_params(g, nid), sorted(n.get("allowed_methods") or ()), n.get("needs_auth")])
+    return hashlib.sha256(raw.encode()).hexdigest()[:12]
+
+
+def merge(previous: KnowledgeGraph | None, current: KnowledgeGraph, version: str, bundle: str = "",
+          detected_at: str = "", active: bool = True) -> KnowledgeGraph:
+    """Fold ``current`` (built for ``version``) into ``previous``. Returns the merged graph."""
+    prev = previous or KnowledgeGraph()
+    same_version = bool(prev.deployments) and prev.deployments[-1]["version"] == version
+    history = prev.deployments[:-1] if same_version else list(prev.deployments)
+    base = history[-1] if history else None
+    merged = KnowledgeGraph(nodes={k: dict(v) for k, v in current.nodes.items()},
+                            edges={k: dict(v) for k, v in current.edges.items()},
+                            notes=list(prev.notes))  # history notes only; build notes go on the deploy
+    now = {k for k, v in current.of_kind("endpoint").items() if v.get("present", True)}
+
+    for nid in sorted(now):
+        old = prev.nodes.get(nid, {})
+        node = merged.nodes[nid]
+        node.update(first_seen=old.get("first_seen", version), last_seen=version, present=True)
+        node.pop("removed_in", None)
+        if not active and old and _params(prev, nid) == _params(current, nid):
+            _carry_active(prev, merged, nid)
+    for nid in set(prev.of_kind("endpoint")) - now:
+        node = dict(prev.nodes[nid])
+        if node.get("present", True):
+            node.update(present=False, removed_in=version)
+        merged.nodes[nid] = node
+    if not active:
+        _carry_personas(prev, merged)
+
+    shapes = {nid: shape_hash(merged, nid) for nid in sorted(now)}
+    old_shapes = base["shapes"] if base else {}
+    for d in history:
+        merged.node("deployment", d["version"], bundle=d.get("bundle", ""),
+                    detected_at=d.get("detected_at", ""), previous=d.get("previous"))
+    merged.node("deployment", version, bundle=bundle, detected_at=detected_at,
+                previous=base["version"] if base else None)
+    for nid, node in merged.of_kind("endpoint").items():
+        first = merged.node("deployment", node["first_seen"]) if node.get("first_seen") else None
+        if first:
+            merged.edge(nid, "introduced_in", first)
+    merged.deployments = history + [{
+        "version": version, "bundle": bundle, "detected_at": detected_at,
+        "previous": base["version"] if base else None,
+        "added": sorted(set(shapes) - set(old_shapes)), "removed": sorted(set(old_shapes) - set(shapes)),
+        "changed": sorted(k for k in set(shapes) & set(old_shapes) if shapes[k] != old_shapes[k]),
+        "active_discovery": active, "notes": list(dict.fromkeys(current.notes)), "shapes": shapes}]
+    return merged
+
+
+def _carry_active(prev: KnowledgeGraph, merged: KnowledgeGraph, nid: str) -> None:
+    old, node = prev.nodes[nid], merged.nodes[nid]
+    carried = False
+    for attr in ACTIVE_ATTRS:
+        if old.get(attr) is not None and node.get(attr) is None:
+            node[attr] = old[attr]
+            carried = True
+    for (s, k, d), a in prev.edges.items():
+        if d == nid and k in ACTIVE_EDGES and s in prev.nodes and (s, k, d) not in merged.edges:
+            merged.nodes.setdefault(s, dict(prev.nodes[s]))
+            merged.edges[(s, k, d)] = {**a, "observed_in": a.get("observed_in") or old.get("last_seen")}
+            carried = True
+    if carried:
+        node["active_evidence_from"] = old.get("active_evidence_from") or old.get("last_seen")
+        for key in [k for k in merged.edges if k[0] == nid and k[1] == "requires"]:
+            del merged.edges[key]  # point the login requirement at what was carried
+        auth = merged.node("auth", {True: "session", False: "none", None: "unknown"}[node.get("needs_auth")])
+        merged.edge(nid, "requires", auth, basis=node.get("auth_basis"))
+        node["roles_allowed"] = sorted(merged.nodes[r]["name"] for r, _ in merged.into(nid, "can_call"))
+        node["roles_denied"] = sorted(merged.nodes[r]["name"] for r, _ in merged.into(nid, "denied"))
+
+
+def _carry_personas(prev: KnowledgeGraph, merged: KnowledgeGraph) -> None:
+    for (s, k, d), a in prev.edges.items():
+        if k in ("member_of", "has_role") and s in prev.nodes and d in prev.nodes:
+            merged.nodes.setdefault(s, dict(prev.nodes[s]))
+            merged.nodes.setdefault(d, dict(prev.nodes[d]))
+            merged.edges.setdefault((s, k, d), dict(a))

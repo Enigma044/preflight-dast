@@ -24,12 +24,8 @@ def _norm(path: str) -> str:
 
 
 def _truth() -> set[str]:
-    return {
-        f"{m} {_norm(r.path)}"
-        for r in app.routes
-        if hasattr(r, "methods") and r.path not in META
-        for m in r.methods - {"HEAD", "OPTIONS"}
-    }
+    # flat_routes also lists routes added with include_router, which app.routes hides in FastAPI 0.141
+    return {f"{m} {_norm(p)}" for m, p, _ in gen_data.flat_routes() if p not in META}
 
 
 @pytest.fixture(scope="module")

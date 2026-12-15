@@ -27,13 +27,16 @@ make demo-live      # same, keeps the control room up at http://127.0.0.1:8001 (
 make demo-live MANUAL=1   # no scripted operator: you confirm and approve in the UI
 ```
 
-**What `make demo` does (about 50 seconds):** starts the synthetic target and the control room,
+**What `make demo` does (about a minute):** starts the synthetic target and the control room,
 simulates a deploy of `v1.0.0` (vulnerable), detects it, maps 21 endpoints (labels the legacy v0 route
 *zombie* and the debug and webhook routes *shadow*), replays the recorded LLM proposals, waits for a
 human to confirm the invariants, runs 8 checks (5 produce proven findings), files 5 tickets, then
 "ships" `v1.1.0` (fixed), detects it, re-runs each stored reproduction and closes all 5 tickets, and
-finally sweeps every check on the fixed build (0 false positives). Output: `out/tickets/*.md`,
-`out/audit.jsonl`, `out/openapi.json` (generated from traffic, no spec) and `docs/BENCHMARKS.md`.
+finally sweeps every check on the fixed build (0 false positives). After the first round of checks it
+crawls the reads as each role and introspects the routes (read-only, about 100 requests), and it keeps
+the application knowledge graph up to date for both deploys. Output: `out/tickets/*.md`,
+`out/audit.jsonl`, `out/openapi.json` (generated from traffic, no spec), `out/knowledge_graph.json`
+and `docs/BENCHMARKS.md`. On 2026-12-15 one run took 66 s, against 45 s before the graph was added.
 
 The scripted stand-in for the human is called `demo-operator` and is announced on screen. It lives in
 `demo/`, outside the agent package.
@@ -48,6 +51,7 @@ flowchart LR
     T["Change watcher<br/>version + JS bundle hash"] --> O["Orchestrator<br/>state machine"]
     O --> R["Recon<br/>bundle · HAR · logs, no spec"]
     R --> I["Inventory<br/>active / zombie / shadow + OpenAPI"]
+    R --> KG["Knowledge graph<br/>roles · tenants · params · workflows<br/>kept across deploys"]
     R --> P["Invariant proposer<br/>LLM: which invariant, which endpoint"]
     P --> V1{{"schema validation<br/>+ catalogue check"}}
     V1 --> H{{"Human confirms<br/>(low confidence queued)"}}
@@ -70,7 +74,7 @@ flowchart LR
     classDef det fill:#e6f0ff,stroke:#2d5fa8;
     classDef gate fill:#e7f7ea,stroke:#1f7a3a,stroke-width:2px;
     class P,PL llm;
-    class T,O,R,I,V1,H,X,VF,TR,RP,RT det;
+    class T,O,R,I,KG,V1,H,X,VF,TR,RP,RT det;
     class G gate;
 ```
 
@@ -217,23 +221,26 @@ Full table, per-check results and every miss: [docs/BENCHMARKS.md](docs/BENCHMAR
 - **Recall is 6/20.** The spec's 8 checks cover fewer issues than first estimated; injection,
   session/auth and server-side classes are out of MVP scope. INV-04, 06 and 07 are clean on the
   vulnerable build because the target already enforces those rules.
-- Recon reads a regex-parsed bundle, a recorded HAR and logs. There is no browser crawl.
+- Recon reads a regex-parsed bundle, a recorded HAR and logs. The knowledge graph adds a read-only
+  role crawl of the bundle's calls and OPTIONS introspection (see `docs/KNOWLEDGE_GRAPH.md`); there is
+  no headless browser.
 - Each state-changing step needs a human approval (57 in the demo, scripted by `demo-operator`).
 - Severity amounts are assumptions for the synthetic app, not TBO figures.
 
 ## Layout
 
 ```
-preflight/   agent: safety (gateway, approvals, kill switch, audit), recon, inventory, discovery
-             (invariant schema, proposer, rulebook), llm, planning, execution (flow, 8 checks,
-             verifier), triage, reporting, orchestrator, ui
+preflight/   agent: safety (gateway, approvals, kill switch, audit), recon (bundle, HAR, logs, role
+             crawl, introspection, router dump), inventory, knowledge (application graph),
+             discovery (invariant schema, proposer, rulebook), llm, planning, execution (flow,
+             8 checks, verifier), triage, reporting, orchestrator, ui
 target/      synthetic B2B travel API (FastAPI), vulnerable/fixed deploys, traffic generator
 specs/       invariants.md: the team-authored property checks
 seeds/       defender-only ground truth (git-ignored)
 demo/        make demo runner, config, recorded LLM responses
 bench/       scorer that compares tickets with the ground truth
 tests/       unit tests, live end-to-end tests, and the build-failing guards
-docs/        ARCHITECTURE, SAFETY, BENCHMARKS, DEMO_SCRIPT
+docs/        ARCHITECTURE, SAFETY, BENCHMARKS, DEMO_SCRIPT, KNOWLEDGE_GRAPH
 ```
 
 ## Ownership
