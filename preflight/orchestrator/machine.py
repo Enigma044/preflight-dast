@@ -24,9 +24,9 @@ from preflight.planning.planner import plan_checks
 from preflight.recon.har_parser import load_steps
 from preflight.reporting.retest import retest_ticket
 from preflight.reporting.tickets import TicketStore
-from preflight.safety.audit import AuditLog
-from preflight.safety.gateway import Gateway, ScopeViolation
+from preflight.safety.gateway import Gateway
 from preflight.safety.killswitch import KillSwitchEngaged
+from preflight.safety.summary import SafetyCounters
 from preflight.triage.triage import triage
 
 from . import watcher
@@ -44,6 +44,7 @@ class Orchestrator:
         self.rulebook = Rulebook(cfg.out_dir / "rulebook.json")
         self.tickets = TicketStore(cfg.out_dir)
         self.knowledge = KnowledgeKeeper(cfg, self.client)
+        self.safety = SafetyCounters(gateway)
         self.plans: dict[str, CheckPlan] = {}
         self.recon: Recon | None = None
         self.ctx: CheckContext | None = None
@@ -73,23 +74,7 @@ class Orchestrator:
 
     def safety_summary(self) -> dict[str, Any]:
         """Counters for the safety panel, recomputed from the audit log (not trusted state)."""
-        events = []
-        path = self.gw.audit.path
-        if path.exists():
-            events = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x]
-        out_of_scope = 0
-        for e in events:
-            if e["event"] == "request" and e["data"].get("channel", "target") == "target":
-                try:
-                    self.gw.scope.check(e["data"]["method"], e["data"]["url"])
-                except ScopeViolation:
-                    out_of_scope += 1
-        ver = AuditLog.verify(path, expected_head=self.gw.audit.head)
-        return {"requests_sent": self.gw.stats["sent"], "refused": self.gw.stats["refused"],
-                "held_for_approval": self.gw.stats["held"],
-                "approvals_used": sum(1 for e in events if e["event"] == "approval_used"),
-                "out_of_scope_sent": out_of_scope, "audit_entries": ver.entries,
-                "audit_chain_ok": ver.ok, "kill_switch": self.gw.killswitch.is_engaged()}
+        return self.safety.summary()
 
     def _publish(self) -> None:
         tickets = self.tickets.all()

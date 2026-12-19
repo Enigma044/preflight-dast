@@ -377,3 +377,118 @@ def test_each_audit_entry_is_one_write_and_is_synced_to_disk(monkeypatch, tmp_pa
     log = audit.AuditLog(tmp_path / "audit.jsonl")
     log.append("request", body="x" * 20_000)  # larger than a buffered writer's chunk
     assert len(writes) == 1 and writes[0].endswith(b"\n") and len(syncs) == 1
+
+
+# -- a long run: reading the audit log must not grow with its size ---------------------------------
+def _write_chain(path, n, start_seq=1, prev=None):
+    """A valid audit chain of ``n`` request entries, written fast (no fsync). Returns the head."""
+    import json
+
+    from preflight.safety.audit import GENESIS, _digest
+
+    prev = prev or GENESIS
+    with path.open("a", encoding="utf-8") as fh:
+        for seq in range(start_seq, start_seq + n):
+            data = {"method": "GET", "url": f"http://127.0.0.1:8000/api/v1/bookings/BK-{seq}",
+                    "channel": "target", "headers": {"accept": "*/*"}, "body": "x" * 300}
+            digest = _digest(prev, seq, 1.0, "request", data)
+            fh.write(json.dumps({"seq": seq, "ts": 1.0, "event": "request", "data": data,
+                                 "prev": prev, "hash": digest}, separators=(",", ":")) + "\n")
+            prev = digest
+    return start_seq + n - 1, prev
+
+
+def test_verify_streams_the_log_instead_of_loading_it(tmp_path):
+    import tracemalloc
+
+    from preflight.safety.audit import AuditLog
+
+    p = tmp_path / "audit.jsonl"
+    head = _write_chain(p, 20_000)
+    size_mb = p.stat().st_size / 1e6
+    tracemalloc.start()
+    v = AuditLog.verify(p, expected_head=head)
+    peak_mb = tracemalloc.get_traced_memory()[1] / 1e6
+    tracemalloc.stop()
+    assert v.ok and v.entries == 20_000
+    assert size_mb > 8 and peak_mb < 2, f"{peak_mb:.1f} MB peak to verify a {size_mb:.1f} MB log"
+
+
+def test_the_gateway_starts_on_a_long_log_without_loading_it(policy, tmp_path):
+    import tracemalloc
+
+    out = tmp_path / "out"
+    out.mkdir()
+    _write_chain(out / "audit.jsonl", 20_000)
+    tracemalloc.start()
+    gw = _gateway(policy, out)
+    peak_mb = tracemalloc.get_traced_memory()[1] / 1e6
+    tracemalloc.stop()
+    gw.close()
+    assert peak_mb < 5, f"{peak_mb:.1f} MB peak to start on a 20,000-entry log"
+
+
+def test_the_safety_summary_reads_only_entries_added_since_the_last_one(policy, tmp_path):
+    from preflight.safety.summary import SafetyCounters
+
+    out = tmp_path / "out"
+    out.mkdir()
+    seq, prev = _write_chain(out / "audit.jsonl", 5_000)
+    gw = _gateway(policy, out)
+    try:
+        counters = SafetyCounters(gw)
+        first = counters.summary()
+        assert first["audit_chain_ok"] and first["audit_entries"] == gw.audit.head[0]
+        before = counters.bytes_read
+        gw.audit.append("approval_used", approval_id="apr-1")
+        second = counters.summary()
+        line = (out / "audit.jsonl").read_bytes().splitlines(keepends=True)[-1]
+        assert counters.bytes_read - before == len(line)  # only the new entry was read
+        assert second["approvals_used"] == first["approvals_used"] + 1
+        assert second["audit_entries"] == first["audit_entries"] + 1 and second["audit_chain_ok"]
+    finally:
+        gw.close()
+
+
+def test_the_safety_summary_still_counts_out_of_scope_requests_found_in_the_log(policy, tmp_path):
+    from preflight.safety.summary import SafetyCounters
+
+    out = tmp_path / "out"
+    out.mkdir()
+    gw = _gateway(policy, out)
+    try:
+        counters = SafetyCounters(gw)
+        assert counters.summary()["out_of_scope_sent"] == 0
+        gw.audit.append("request", method="GET", url="http://evil.example/x", channel="target")
+        assert counters.summary()["out_of_scope_sent"] == 1
+    finally:
+        gw.close()
+
+
+def test_the_safety_summary_notices_an_edited_entry(policy, tmp_path):
+    from preflight.safety.summary import SafetyCounters
+
+    out = tmp_path / "out"
+    out.mkdir()
+    gw = _gateway(policy, out)
+    try:
+        counters = SafetyCounters(gw)
+        assert counters.summary()["audit_chain_ok"]
+        gw.audit.append("request", method="GET", url="http://127.0.0.1:8000/a", channel="target")
+        with (out / "audit.jsonl").open("a") as fh:  # someone appends a forged line
+            fh.write('{"seq": 99, "ts": 1, "event": "request", "data": {}, "prev": "x", "hash": "y"}\n')
+        assert counters.summary()["audit_chain_ok"] is False
+    finally:
+        gw.close()
+
+
+def test_a_torn_tail_longer_than_one_read_chunk_is_set_aside_whole(tmp_path):
+    from preflight.safety.audit import AuditLog
+
+    p = tmp_path / "audit.jsonl"
+    _write_chain(p, 3)
+    good = p.read_bytes()
+    p.write_bytes(good + b'{"seq": 4, "data": "' + b"x" * 150_000)
+    torn = AuditLog.set_aside_torn_tail(p)
+    assert len(torn) > 150_000 and p.read_bytes() == good and AuditLog.verify(p).ok
+    assert AuditLog.set_aside_torn_tail(p) == b""  # a clean log is left alone

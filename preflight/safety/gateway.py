@@ -346,7 +346,7 @@ class Gateway:
             raise
         self.approvals = ApprovalQueue(out / "approvals.json", self.reserved.ttl_s, wall_clock)
         # Read from the audit chain, so putting back an old approvals.json does not revive a used approval.
-        self._spent = {e["data"].get("approval_id") for e in self.audit.entries()
+        self._spent = {e["data"].get("approval_id") for e in AuditLog.iter_entries(self.audit.path)
                        if e["event"] == "approval_used"}
         self._channels = {"target": Channel(self.limits, clock), "llm": Channel(llm_limits, clock)}
         self._keys: dict[str, _Attempt] = {}
