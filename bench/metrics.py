@@ -61,6 +61,15 @@ def deploy_rows(deploys: list[dict[str, Any]], milestones: dict[str, dict[str, f
     return rows
 
 
+def archived_events(out_dir: Path) -> list[dict[str, Any]]:
+    """Events the run moved out of state.json to keep it small (oldest first)."""
+    try:
+        lines = (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return [json.loads(x) for x in lines if x.strip()]
+
+
 def collect(out_dir: Path, deploys: list[dict[str, Any]], wall_s: float, result: str) -> dict[str, Any]:
     """Assemble the metrics of the run in ``out_dir`` and write ``metrics.json`` there."""
     try:
@@ -80,7 +89,7 @@ def collect(out_dir: Path, deploys: list[dict[str, Any]], wall_s: float, result:
         # from the orchestrator noticing the first deploy / from the deploy itself (includes start-up)
         "detect_to_first_finding_s": sb.get("deploy_to_first_proof_s"),
         "deploy_to_first_finding_s": rows[0]["first_finding_s"] if rows else None,
-        "phases_s": phase_seconds(state.get("events", [])),
+        "phases_s": phase_seconds(archived_events(out_dir) + state.get("events", [])),
         "deploys": rows,
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1), encoding="utf-8")

@@ -492,3 +492,40 @@ def test_a_torn_tail_longer_than_one_read_chunk_is_set_aside_whole(tmp_path):
     torn = AuditLog.set_aside_torn_tail(p)
     assert len(torn) > 150_000 and p.read_bytes() == good and AuditLog.verify(p).ok
     assert AuditLog.set_aside_torn_tail(p) == b""  # a clean log is left alone
+
+
+# -- state.json stays small on a long run ---------------------------------------------------------
+def test_state_json_keeps_the_newest_events_and_archives_the_rest_in_order(tmp_path):
+    import json
+
+    from preflight.orchestrator.state import MAX_EVENTS, RunState
+
+    rs = RunState(tmp_path / "state.json")
+    for i in range(MAX_EVENTS + 120):
+        rs.event("CHECKING", f"event {i}")
+    kept = json.loads((tmp_path / "state.json").read_text())["events"]
+    archived = [json.loads(x) for x in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert len(kept) == MAX_EVENTS and len(archived) == 120
+    assert [e["msg"] for e in archived + kept] == [f"event {i}" for i in range(MAX_EVENTS + 120)]
+
+
+def test_a_new_run_starts_with_an_empty_event_archive(tmp_path):
+    from preflight.orchestrator.state import MAX_EVENTS, RunState
+
+    rs = RunState(tmp_path / "state.json")
+    for i in range(MAX_EVENTS + 5):
+        rs.event("CHECKING", f"event {i}")
+    RunState(tmp_path / "state.json")  # state.json starts fresh, so the archive must too
+    assert not (tmp_path / "events.jsonl").exists()
+
+
+def test_phase_times_in_metrics_include_archived_events(tmp_path):
+    import json
+
+    from bench.metrics import collect
+
+    archived = [{"ts": 0.0, "state": "MAPPING", "msg": ""}, {"ts": 10.0, "state": "CHECKING", "msg": ""}]
+    (tmp_path / "events.jsonl").write_text("\n".join(json.dumps(e) for e in archived) + "\n")
+    (tmp_path / "state.json").write_text(json.dumps({"events": [{"ts": 25.0, "state": "DONE", "msg": ""}]}))
+    m = collect(tmp_path, [], 25.0, "done")
+    assert m["phases_s"] == {"MAPPING": 10.0, "CHECKING": 15.0}
