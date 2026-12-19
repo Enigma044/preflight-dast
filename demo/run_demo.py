@@ -144,8 +144,7 @@ def main() -> int:
         if res["ground_truth"]:
             print(f" seeded issues found            {res['found']} / {res['total']}  ({', '.join(res['found_ids'])})")
         else:
-            print(f" issues found                   {len(res['found_ids'])} seeded issues matched "
-                  "(ground truth is private; total not shown)")
+            print(" seeded issues found            not scored: seeds/seeds.yaml (private) is absent")
         print(f" findings / tickets resolved    {len(tickets)} / {resolved}")
         print(f" false positives (fixed build)  {orch.false_positives}")
         print(f" deploy -> first proof          {res['deploy_to_first_proof_s']} s")
