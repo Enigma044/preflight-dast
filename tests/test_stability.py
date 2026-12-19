@@ -185,7 +185,7 @@ def test_a_live_holder_slower_than_three_seconds_is_waited_for_not_a_timeout(tmp
             time.sleep(3.3)
 
     threading.Thread(target=slow_holder, daemon=True).start()
-    held.wait()
+    assert held.wait(timeout=5)
     t0 = time.monotonic()
     rec = q.request("refund", "POST", "http://127.0.0.1:8000/x", "fp", "agent", "test")
     assert rec["status"] == "pending" and time.monotonic() - t0 >= 3.0
@@ -226,3 +226,66 @@ def test_the_file_lock_keeps_processes_out_of_each_others_read_modify_write(tmp_
              for _ in range(4)]
     assert [p.wait(timeout=60) for p in procs] == [0, 0, 0, 0]
     assert counter.read_text() == "200"  # no lost update
+
+
+# -- rulebook: two humans deciding at once --------------------------------------------------------
+def _low_confidence_rulebook(path):
+    from preflight.discovery.invariant_schema import InvariantCandidate
+    from preflight.discovery.invariants import Proposal
+    from preflight.discovery.rulebook import Rulebook
+
+    cands = [InvariantCandidate(id=f"INV-0{i}", kind="refund_bound", statement="refund never exceeds paid",
+                                method="POST", endpoint="/api/v1/bookings/{booking_id}/refunds",
+                                confidence=0.4) for i in (1, 2)]
+    book = Rulebook(path)
+    book.propose(Proposal(accepted=cands, low_confidence_ids=["INV-01", "INV-02"]))
+    return book
+
+
+def test_two_humans_confirming_at_once_both_decisions_are_kept(monkeypatch, tmp_path):
+    import threading
+
+    from preflight.discovery import rulebook
+    from preflight.discovery.rulebook import Rulebook
+
+    _low_confidence_rulebook(tmp_path / "rulebook.json")
+    real_read, both_read = rulebook.read_file, threading.Barrier(2)
+
+    def read_then_wait(path):
+        text = real_read(path)
+        try:  # make the UI and the CLI read before either writes; a lock lets only one in
+            both_read.wait(timeout=0.5)
+        except threading.BrokenBarrierError:
+            pass
+        return text
+
+    monkeypatch.setattr(rulebook, "read_file", read_then_wait)
+    workers = [threading.Thread(target=Rulebook(tmp_path / "rulebook.json").confirm_low_confidence,
+                                args=(inv, name)) for inv, name in (("INV-01", "alice"), ("INV-02", "bob"))]
+    [w.start() for w in workers]
+    [w.join() for w in workers]
+    monkeypatch.setattr(rulebook, "read_file", real_read)
+    items = Rulebook(tmp_path / "rulebook.json").data()["items"]
+    assert {i: v["decided_by"] for i, v in items.items()} == {"INV-01": "alice", "INV-02": "bob"}
+
+
+def test_reading_the_rulebook_waits_for_a_write_in_progress(tmp_path):
+    """On Windows a read that overlaps the file swap fails; a read under the same lock never overlaps."""
+    import threading
+    import time
+
+    from preflight.safety.files import locked
+
+    book = _low_confidence_rulebook(tmp_path / "rulebook.json")
+    held = threading.Event()
+
+    def writer():  # another process writing: it holds the rulebook's lock file
+        with locked(tmp_path / "rulebook.lock"):
+            held.set()
+            time.sleep(0.3)
+
+    threading.Thread(target=writer, daemon=True).start()
+    assert held.wait(timeout=5)
+    t0 = time.monotonic()
+    assert book.awaiting_confirmation() == ["INV-01", "INV-02"]
+    assert time.monotonic() - t0 >= 0.25

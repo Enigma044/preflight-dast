@@ -4,6 +4,9 @@ Confirmation is a human action. ``confirm_invariants`` confirms every proposed i
 not low-confidence in one go ("a human confirms the set once"); low-confidence ones sit in a queue
 and need ``confirm_low_confidence`` one by one. ``tests/test_no_auto_approve.py`` fails the build
 if agent code calls any of these.
+
+The orchestrator, the operator UI and the CLI share the file, so every read and every
+read-modify-write holds the same lock: no decision is lost and no read sees a half-swapped file.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from preflight.safety.approval import require_human
-from preflight.safety.files import read_file, replace_file
+from preflight.safety.files import locked, read_file, replace_file
 
 from .invariant_schema import InvariantCandidate
 from .invariants import Proposal
@@ -30,15 +33,20 @@ class Rulebook:
     # -- agent side ---------------------------------------------------------------------------
     def propose(self, proposal: Proposal, provenance: dict[str, str] | None = None) -> None:
         low = set(proposal.low_confidence_ids)
-        self._save({
-            "provenance": provenance or {}, "prompt_version": proposal.prompt_version,
-            "llm": proposal.llm, "rejected": proposal.rejected,
-            "items": {c.id: {"invariant": c.model_dump(), "status": PROPOSED,
-                             "low_confidence": c.id in low, "decided_by": None, "decided": None}
-                      for c in proposal.accepted},
-        })
+        with self._locked():
+            self._save({
+                "provenance": provenance or {}, "prompt_version": proposal.prompt_version,
+                "llm": proposal.llm, "rejected": proposal.rejected,
+                "items": {c.id: {"invariant": c.model_dump(), "status": PROPOSED,
+                                 "low_confidence": c.id in low, "decided_by": None, "decided": None}
+                          for c in proposal.accepted},
+            })
 
     def data(self) -> dict[str, Any]:
+        with self._locked():
+            return self._read()
+
+    def _read(self) -> dict[str, Any]:
         try:
             return json.loads(read_file(self.path))
         except (FileNotFoundError, ValueError):
@@ -59,13 +67,14 @@ class Rulebook:
     def confirm_invariants(self, by: str) -> list[str]:
         """Confirm every proposed, non-low-confidence invariant. Returns the confirmed ids."""
         require_human(by)
-        d = self.data()
-        done = []
-        for inv_id, v in d["items"].items():
-            if v["status"] == PROPOSED and not v["low_confidence"]:
-                self._decide(v, CONFIRMED, by)
-                done.append(inv_id)
-        self._save(d)
+        with self._locked():
+            d = self._read()
+            done = []
+            for inv_id, v in d["items"].items():
+                if v["status"] == PROPOSED and not v["low_confidence"]:
+                    self._decide(v, CONFIRMED, by)
+                    done.append(inv_id)
+            self._save(d)
         return done
 
     def confirm_low_confidence(self, inv_id: str, by: str) -> None:
@@ -78,12 +87,16 @@ class Rulebook:
 
     # -- storage ------------------------------------------------------------------------------
     def _set(self, inv_id: str, status: str, by: str, need_low: bool = False) -> None:
-        d = self.data()
-        v = d["items"].get(inv_id)
-        if v is None or v["status"] != PROPOSED or (need_low and not v["low_confidence"]):
-            raise KeyError(f"{inv_id} is not awaiting that decision")
-        self._decide(v, status, by)
-        self._save(d)
+        with self._locked():
+            d = self._read()
+            v = d["items"].get(inv_id)
+            if v is None or v["status"] != PROPOSED or (need_low and not v["low_confidence"]):
+                raise KeyError(f"{inv_id} is not awaiting that decision")
+            self._decide(v, status, by)
+            self._save(d)
+
+    def _locked(self):
+        return locked(self.path.with_suffix(".lock"))
 
     @staticmethod
     def _decide(v: dict[str, Any], status: str, by: str) -> None:
