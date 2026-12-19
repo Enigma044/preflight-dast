@@ -1171,3 +1171,92 @@ def test_ci_runs_on_the_oldest_and_newest_python_we_support():
 
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8-sig"))
     assert {"3.12", "3.14"} <= set(ci["jobs"]["test"]["strategy"]["matrix"]["python-version"])
+
+
+# -- masking learned secrets costs the same however many have been learned --------------------------
+def _reference_mask(known, text):
+    """The masking rule written the slow, obvious way: mark every character of every occurrence of
+    every learned value, then replace each run of marked characters that overlap as one span."""
+    from preflight.safety.redaction import REDACTED
+
+    spans = sorted((i, i + len(v)) for v in known for i in range(len(text)) if text.startswith(v, i))
+    out, pos, merged = [], 0, []
+    for start, end in spans:
+        if merged and start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    for start, end in merged:
+        out += [text[pos:start], REDACTED]
+        pos = end
+    return "".join(out) + text[pos:]
+
+
+@pytest.mark.parametrize("recent_max", [512, 3])  # 3: the trie is built and rebuilt many times
+def test_masking_learned_secrets_matches_the_plain_rule_exactly(monkeypatch, recent_max):
+    import json
+    import random
+    import string
+
+    from preflight.safety import redaction
+
+    monkeypatch.setattr(redaction, "RECENT_MAX", recent_max)
+    rnd = random.Random(7)
+    alphabet = string.ascii_letters + string.digits + "-_.~%/+=é漢"
+    for trial in range(40):
+        redaction.forget_all()
+        secrets_ = ["".join(rnd.choice(alphabet) for _ in range(rnd.randint(8, 40))) for _ in range(30)]
+        secrets_ += [s[: rnd.randint(8, len(s))] for s in secrets_[:5]]  # prefixes of other secrets
+        secrets_ += [s + "tail" for s in secrets_[5:8]]  # secrets that contain other secrets
+        rnd.shuffle(secrets_)
+        for s in secrets_[: 10 + trial * 3 % 25]:
+            redaction.learn(s)
+            if rnd.random() < 0.3:
+                redaction._mask_known("warm up: " + s)  # builds the trie when RECENT_MAX is passed
+        known = set(redaction._known)
+        pieces = [rnd.choice(secrets_), json.dumps(rnd.choice(secrets_)), "plain text ", "x", "%2F"]
+        text = "".join(rnd.choice(pieces) for _ in range(30))
+        assert redaction._mask_known(text) == _reference_mask(known, text), trial
+    redaction.forget_all()
+
+
+def test_no_character_of_a_learned_value_survives_an_overlap_or_a_newer_prefix(monkeypatch):
+    from preflight.safety import redaction
+
+    monkeypatch.setattr(redaction, "RECENT_MAX", 0)  # each learned value is folded into the trie
+    redaction.forget_all()
+    redaction.learn("abcdefgh12345")  # old: in the trie
+    redaction._mask_known("build the trie now......")
+    redaction.learn("abcdefgh")  # newer, and a prefix of the old one
+    assert redaction._mask_known("x abcdefgh12345 y") == "x [REDACTED] y"
+    redaction.forget_all()
+    redaction.learn("AAAABBBB", "BBBBCCCC")  # partial overlap: the old rule left "CCCC" behind
+    assert redaction._mask_known("AAAABBBBCCCC") == "[REDACTED]"
+    assert redaction._mask_known("AAAABBBB and BBBBCCCC") == "[REDACTED] and [REDACTED]"
+    redaction.forget_all()
+
+
+def test_masking_cost_does_not_grow_with_the_number_of_learned_secrets():
+    import secrets
+    import time
+
+    from preflight.safety import redaction
+
+    body = ('{"id": "BK-3001", "tenant_id": "T1", "status": "paid", "customer": {"name": "Meera Shah", '
+            '"email": "meera@cust.test"}, "segments": [{"from": "DEL", "to": "JAI"}]}') * 5
+
+    def cost(logins):
+        redaction.forget_all()
+        for _ in range(logins):  # a login answer carries a token and a CSRF token
+            redaction.learn_json({"token": "tok_" + secrets.token_hex(24),
+                                  "csrf_token": secrets.token_urlsafe(24)})
+        redaction._mask_known(body)  # any one-off preparation is not what is measured
+        t = time.perf_counter()
+        for _ in range(200):
+            redaction._mask_known(body)
+            redaction._mask_known("tenant_id")  # redact_json masks every key, so short strings count too
+        return time.perf_counter() - t
+
+    small, large = cost(590), cost(5900)  # ten deploy cycles of logins, and a hundred
+    redaction.forget_all()
+    assert large < small * 4, (small, large)  # matching each value in turn: about 12 times

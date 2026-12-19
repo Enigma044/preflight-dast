@@ -55,6 +55,13 @@ _SHAPES = re.compile(
 
 _lock = threading.Lock()
 _known: set[str] = set()
+# Matching every learned value one by one costs more with each login (about 118 values per deploy
+# cycle), and redact_json runs it for every key. So older values are matched by one compiled trie
+# regex; values learned since it was built wait in _recent and are searched one by one until there are
+# RECENT_MAX of them, then the trie is rebuilt with them. Nothing is ever dropped.
+RECENT_MAX = 512
+_compiled: re.Pattern[str] | None = None
+_recent: list[str] = []
 
 
 def _percent_encoded(value: str) -> str:
@@ -67,7 +74,10 @@ def learn(*values: Any) -> None:
     with _lock:
         for v in values:
             if isinstance(v, str) and len(v) >= MIN_SECRET_LEN and v != REDACTED:
-                _known.update((v, json.dumps(v)[1:-1], _percent_encoded(v)))  # as is, in JSON, in a URL
+                for form in (v, json.dumps(v)[1:-1], _percent_encoded(v)):  # as is, in JSON, in a URL
+                    if form not in _known:
+                        _known.add(form)
+                        _recent.append(form)
 
 
 def learn_json(obj: Any) -> None:
@@ -85,17 +95,65 @@ def learn_json(obj: Any) -> None:
 
 def forget_all() -> None:
     """Clear learned values (tests only)."""
+    global _compiled
     with _lock:
         _known.clear()
+        _recent.clear()
+        _compiled = None
+
+
+def _trie_regex(values: list[str]) -> re.Pattern[str]:
+    """A regex that, at every position, captures the longest of ``values`` starting there. It is a
+    trie of characters, so one attempt costs about the length of a value, not the number of values."""
+    trie: dict[str, Any] = {}
+    for value in values:
+        node = trie
+        for ch in value:
+            node = node.setdefault(ch, {})
+        node[""] = {}
+
+    def emit(node: dict[str, Any]) -> str:
+        alts = [re.escape(ch) + emit(sub) for ch, sub in sorted(node.items()) if ch]
+        if not alts:
+            return ""
+        body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
+        return f"(?:{body})?" if "" in node else body  # greedy: the longer value wins
+
+    return re.compile(f"(?=({emit(trie)}))")  # a lookahead, so overlapping occurrences are all found
+
+
+def _matchers() -> tuple[re.Pattern[str] | None, list[str]]:
+    global _compiled
+    with _lock:
+        if len(_recent) > RECENT_MAX:
+            _compiled = _trie_regex(sorted(_known))
+            _recent.clear()
+        return _compiled, list(_recent)
 
 
 def _mask_known(text: str) -> str:
-    with _lock:
-        known = sorted(_known, key=len, reverse=True)  # longest first: one value may contain another
-    for value in known:
-        if value in text:
-            text = text.replace(value, REDACTED)
-    return text
+    """Replace every occurrence of every learned value. Occurrences that overlap are masked as one
+    span, so no character of a learned value is left, whatever order the values were learned in."""
+    if len(text) < MIN_SECRET_LEN:  # every learned form is at least this long
+        return text
+    compiled, recent = _matchers()
+    spans = [(m.start(), m.start() + len(m.group(1))) for m in compiled.finditer(text)] if compiled else []
+    for value in recent:
+        i = text.find(value)
+        while i != -1:
+            spans.append((i, i + len(value)))
+            i = text.find(value, i + 1)
+    if not spans:
+        return text
+    spans.sort()
+    out, pos, (cur_start, cur_end) = [], 0, spans[0]
+    for start, end in [*spans[1:], (len(text) + 1, 0)]:
+        if start < cur_end:  # overlaps the current span: one masked span
+            cur_end = max(cur_end, end)
+            continue
+        out += [text[pos:cur_start], REDACTED]
+        pos, cur_start, cur_end = cur_end, start, end
+    return "".join(out) + text[pos:]
 
 
 def scrub(text: str) -> str:
