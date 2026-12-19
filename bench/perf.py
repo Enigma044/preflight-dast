@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -20,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from bench.metrics import _commit
+from bench.metrics import commit
 
 ROOT = Path(__file__).resolve().parent.parent
 PERF_DIR = ROOT / "out-perf"
@@ -64,8 +66,9 @@ def _order(keys: set[str]) -> list[str]:
 
 
 def table(agg: dict[str, dict[str, float]]) -> str:
-    lines = ["| Metric | Median | Min | Max |", "|---|---|---|---|"]
-    lines += [f"| {k} | {agg[k]['median']} | {agg[k]['min']} | {agg[k]['max']} |" for k in _order(set(agg))]
+    lines = ["| Metric | Median | Min | Max | Runs |", "|---|---|---|---|---|"]
+    lines += [f"| {k} | {agg[k]['median']} | {agg[k]['min']} | {agg[k]['max']} | {agg[k]['n']} |"
+              for k in _order(set(agg))]
     return "\n".join(lines)
 
 
@@ -79,16 +82,32 @@ def compare(old: dict[str, dict[str, float]], new: dict[str, dict[str, float]]) 
     return "\n".join(lines)
 
 
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the demo and the target/UI servers it started, so the next run gets ports 8000/8001."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)  # the demo runs in its own process group
+    except (AttributeError, OSError):  # Windows, or already gone
+        proc.kill()
+    proc.wait()
+
+
 def run_once(i: int, timeout_s: int) -> tuple[bool, dict[str, Any] | None]:
-    log = PERF_DIR / f"run-{i}.log"
-    with log.open("w", encoding="utf-8") as fh:
-        proc = subprocess.run([sys.executable, "-m", "demo.run_demo"], cwd=ROOT, stdout=fh,
-                              stderr=subprocess.STDOUT, timeout=timeout_s, check=False)
+    """One demo run. Returns (passed, metrics); metrics is None when the run wrote none."""
     metrics_file = ROOT / "out" / "metrics.json"
+    metrics_file.unlink(missing_ok=True)  # a run that dies early must not reuse the last run's file
+    with (PERF_DIR / f"run-{i}.log").open("w", encoding="utf-8") as fh:
+        proc = subprocess.Popen([sys.executable, "-m", "demo.run_demo"], cwd=ROOT, stdout=fh,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            fh.write(f"\n[bench.perf] killed after {timeout_s}s\n")
+            return False, None
     if not metrics_file.exists():
         return False, None
     shutil.copy(metrics_file, PERF_DIR / f"metrics-{i}.json")
-    return proc.returncode == 0, json.loads(metrics_file.read_text(encoding="utf-8"))
+    return code == 0, json.loads(metrics_file.read_text(encoding="utf-8"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -108,14 +127,14 @@ def main(argv: list[str] | None = None) -> int:
         ok, metrics = run_once(i, args.timeout)
         print(f"run {i}/{args.runs}: {'PASSED' if ok else 'FAILED'} in {time.time() - t0:.0f}s "
               f"(log: out-perf/run-{i}.log)", flush=True)
-        passed += ok
-        if metrics:
+        if ok and metrics:  # a failed run's numbers would distort the medians
+            passed += 1
             runs.append(metrics)
     if not runs:
-        print("no run produced out/metrics.json; nothing to report")
+        print("no run passed; nothing to report")
         return 1
     agg = aggregate(runs)
-    report = {"schema": 1, "commit": _commit(), "date": time.strftime("%Y-%m-%d %H:%M"),
+    report = {"schema": 1, "commit": commit(), "date": time.strftime("%Y-%m-%d %H:%M"),
               "runs": len(runs), "passed": passed, "metrics": agg}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=1), encoding="utf-8")
@@ -127,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\nBefore: {args.compare} (commit {old.get('commit')}, {old.get('runs')} runs)\n")
         print(text)
         (PERF_DIR / "compare.md").write_text(text + "\n", encoding="utf-8")
-    return 0 if passed == len(runs) == args.runs else 1
+    return 0 if passed == args.runs else 1
 
 
 if __name__ == "__main__":

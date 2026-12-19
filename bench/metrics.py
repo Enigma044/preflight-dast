@@ -27,7 +27,7 @@ def max_rss_mb() -> float | None:
     return round(peak / (1024 * 1024 if sys.platform == "darwin" else 1024), 1)  # macOS: bytes
 
 
-def _commit() -> str:
+def commit() -> str:
     try:
         return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True,
                               text=True, check=True).stdout.strip()
@@ -40,19 +40,23 @@ def phase_seconds(events: list[dict[str, Any]]) -> dict[str, float]:
     out: dict[str, float] = {}
     for cur, nxt in zip(events, events[1:], strict=False):
         out[cur["state"]] = out.get(cur["state"], 0.0) + (nxt["ts"] - cur["ts"])
-    return {k: round(v, 1) for k, v in out.items()}
+    return {k: round(v, 2) for k, v in out.items()}
 
 
 def deploy_rows(deploys: list[dict[str, Any]], milestones: dict[str, dict[str, float]]
                 ) -> list[dict[str, Any]]:
-    """Per deploy: seconds from the moment it was made to each milestone the orchestrator reached."""
+    """Per deploy: seconds from the moment it was made to each milestone the orchestrator reached.
+
+    ``deploys[i]["ts"]`` is taken just before the deploy request is sent, so every figure is an upper
+    bound and never negative."""
+    names = {"detected": "detect_s", "first_finding": "first_finding_s", "checks_done": "checks_done_s",
+             "cycle_done": "cycle_done_s"}
     rows = []
     for d in deploys:
         marks = milestones.get(d["version"], {})
         row: dict[str, Any] = {"version": d["version"], "deployed_at": d["ts"]}
-        for name in ("detected", "first_finding", "checks_done", "cycle_done"):
-            key = "detect_s" if name == "detected" else f"{name}_s"
-            row[key] = round(marks[name] - d["ts"], 1) if name in marks else None
+        for name, key in names.items():
+            row[key] = round(marks[name] - d["ts"], 2) if name in marks else None
         rows.append(row)
     return rows
 
@@ -66,13 +70,14 @@ def collect(out_dir: Path, deploys: list[dict[str, Any]], wall_s: float, result:
     saf, sb = state.get("safety", {}), state.get("scoreboard", {})
     rows = deploy_rows(deploys, state.get("milestones", {}))
     metrics = {
-        "schema": SCHEMA, "commit": _commit(), "result": result, "wall_s": round(wall_s, 1),
+        "schema": SCHEMA, "commit": commit(), "result": result, "wall_s": round(wall_s, 1),
         "max_rss_mb": max_rss_mb(),
         "requests_sent": saf.get("requests_sent"), "requests_held": saf.get("held_for_approval"),
         "approvals_used": saf.get("approvals_used"), "refused": saf.get("refused"),
         "out_of_scope_sent": saf.get("out_of_scope_sent"), "audit_entries": saf.get("audit_entries"),
         "findings": sb.get("findings"), "resolved": sb.get("resolved"),
         "false_positives_clean_build": sb.get("false_positives_clean_build"),
+        # from the orchestrator noticing the first deploy / from the deploy itself (includes start-up)
         "detect_to_first_finding_s": sb.get("deploy_to_first_proof_s"),
         "deploy_to_first_finding_s": rows[0]["first_finding_s"] if rows else None,
         "phases_s": phase_seconds(state.get("events", [])),

@@ -42,10 +42,11 @@ def say(who: str, msg: str) -> None:
 
 
 def deploy(version: str, mode: str, reset: bool) -> None:
+    ts = time.time()  # before the request: detection times are then an upper bound, never negative
     r = httpx.post(f"{TARGET}/_deploy", headers={"x-deploy-token": DEPLOY_TOKEN}, timeout=10,
                    json={"version": version, "mode": mode, "reset": reset})
     r.raise_for_status()
-    DEPLOYS.append({"version": version, "ts": time.time()})
+    DEPLOYS.append({"version": version, "ts": ts})
 
 
 def wait_up(url: str, seconds: float = 20) -> None:
