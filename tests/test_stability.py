@@ -932,3 +932,69 @@ def test_a_stale_token_kept_by_a_check_is_retried_with_the_newer_one_without_ano
     ctx.call("GET", "/a", token=stale)  # renews the login: t2
     assert ctx.call("GET", "/b", token=stale).status == 200
     assert target.calls[-1] == ("/b", "t2") and target.issued == 2
+
+
+# -- a bad command line or config gives a clear error, not a traceback ------------------------------
+def _demo_config():
+    import yaml
+
+    return yaml.safe_load((ROOT / "demo" / "config.yaml").read_text(encoding="utf-8"))
+
+
+def _write_config(tmp_path, data):
+    import yaml
+
+    (tmp_path / "demo").mkdir(exist_ok=True)
+    p = tmp_path / "demo" / "config.yaml"
+    p.write_text("" if data is None else yaml.safe_dump(data), encoding="utf-8")
+    return p
+
+
+@pytest.mark.parametrize("change,where", [
+    (lambda d: None, "empty"),
+    (lambda d: {k: v for k, v in d.items() if k != "target"}, "target"),
+    (lambda d: {**d, "accounts": [{k: v for k, v in d["accounts"][0].items() if k != "password"}]},
+     "accounts.0.password"),
+    (lambda d: {**d, "approval_wait_seconds": "two minutes"}, "approval_wait_seconds"),
+    (lambda d: {**d, "accounts": "acme_admin"}, "accounts"),
+    (lambda d: {**d, "accounts": []}, "accounts"),
+    (lambda d: {**d, "aproval_wait_seconds": 5}, "aproval_wait_seconds"),  # a typo is not ignored
+    (lambda d: {**d, "poll_seconds": 0}, "poll_seconds"),
+])
+def test_a_bad_config_is_a_config_error_naming_the_field(tmp_path, change, where):
+    from preflight.orchestrator.config import ConfigError, load_config
+
+    p = _write_config(tmp_path, change(_demo_config()))
+    with pytest.raises(ConfigError, match=where.replace(".", r"\.")) as err:
+        load_config(p)
+    assert str(p) in str(err.value)
+
+
+def test_the_demo_config_still_loads_the_same(tmp_path):
+    from preflight.orchestrator.config import load_config
+
+    cfg = load_config(ROOT / "demo" / "config.yaml")
+    assert cfg.base_url == "http://127.0.0.1:8000" and cfg.har == ROOT / "target" / "data" / "journeys.har"
+    assert cfg.routes == ROOT / "target" / "data" / "routes.json" and cfg.out_dir == ROOT / "out"
+    assert (cfg.approval_wait_s, cfg.confirm_wait_s, cfg.poll_s, cfg.monitor_timeout_s) == (120, 120, 1, 120)
+    assert cfg.post_fix_sweep is True and [a.name for a in cfg.accounts][:2] == ["acme_admin", "acme_agent"]
+    assert cfg.accounts[0].password == "Test-Pass-1!"
+
+
+def _orchestrator_cli(*args):
+    import subprocess
+    import sys
+
+    return subprocess.run([sys.executable, "-m", "preflight.orchestrator", *args], cwd=ROOT,
+                          capture_output=True, text=True, timeout=60)
+
+
+def test_config_flag_with_no_value_is_a_usage_error_not_an_index_error():
+    r = _orchestrator_cli("--config")
+    assert r.returncode == 2 and "--config" in r.stderr and "Traceback" not in r.stderr
+
+
+def test_a_bad_config_stops_the_cli_with_one_clear_line(tmp_path):
+    p = _write_config(tmp_path, {k: v for k, v in _demo_config().items() if k != "target"})
+    r = _orchestrator_cli("--config", str(p))
+    assert r.returncode == 2 and "Traceback" not in r.stderr and "target" in r.stderr
