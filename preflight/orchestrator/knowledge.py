@@ -8,8 +8,10 @@ Later deploys carry the last active evidence forward for endpoints whose shape h
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, TypeVar
 
 from preflight.execution.client import ApiClient
 from preflight.knowledge.builder import Evidence, build_graph
@@ -19,11 +21,23 @@ from preflight.knowledge.policy import KnowledgePolicy, load_policy
 from preflight.recon.crawler import CrawlReport, crawl
 from preflight.recon.introspect import IntrospectionReport, introspect
 from preflight.recon.router_dump import DeclaredRoute, RouterDumpError, load_router_dump
+from preflight.safety.killswitch import KillSwitchEngaged
 
 from .config import Config
 from .pipeline import Recon
 
 GRAPH_FILE = "knowledge_graph.json"
+T = TypeVar("T")
+
+
+def _safely(what: str, notes: list[str], fn: Callable[..., T], *args: Any) -> T | None:
+    try:
+        return fn(*args)
+    except KillSwitchEngaged:
+        raise
+    except Exception as exc:  # discovery is best effort; it must never end the deploy cycle
+        notes.append(f"{what} failed: {type(exc).__name__}: {exc}"[:300])
+        return None
 
 
 class KnowledgeKeeper:
@@ -37,10 +51,13 @@ class KnowledgeKeeper:
         when = self.policy.discovery.active_on
         return when == "every_deploy" or (when == "first_deploy" and self.active_runs == 0)
 
-    def active(self, recon: Recon, routes: list[DeclaredRoute]) -> tuple[CrawlReport, IntrospectionReport]:
+    def active(self, recon: Recon, routes: list[DeclaredRoute], notes: list[str]
+               ) -> tuple[CrawlReport | None, IntrospectionReport | None]:
+        """Run the role crawl and the introspection. A bug in either is noted and that report is left
+        out, so the graph is still built and the deploy cycle goes on; the kill switch still stops it."""
         d = self.policy.discovery
-        report = crawl(self.client, self.cfg.accounts, recon.amap, d.crawl.max_requests_per_persona,
-                       d.crawl.max_ids_per_template)
+        report = _safely("role crawl", notes, crawl, self.client, self.cfg.accounts, recon.amap,
+                         d.crawl.max_requests_per_persona, d.crawl.max_ids_per_template)
         templates: dict[str, dict[str, list[str]]] = {}
         gets: set[str] = set()
         for e in recon.amap.endpoints.values():
@@ -53,8 +70,8 @@ class KnowledgeKeeper:
             templates.setdefault(r.template, {})
             if r.method == "GET":
                 gets.add(r.template)
-        intro = introspect(self.client, templates, gets, d.introspection.max_requests,
-                           d.introspection.methods, d.introspection.anonymous_get)
+        intro = _safely("introspection", notes, introspect, self.client, templates, gets,
+                        d.introspection.max_requests, d.introspection.methods, d.introspection.anonymous_get)
         self.active_runs += 1
         return report, intro
 
@@ -63,7 +80,7 @@ class KnowledgeKeeper:
         notes: list[str] = []
         routes = self._routes(version, notes)
         inventory = self._inventory(notes)
-        crawl_report, intro = self.active(recon, routes) if active else (None, None)
+        crawl_report, intro = self.active(recon, routes, notes) if active else (None, None)
         graph = build_graph(Evidence(recon.amap, recon.labels, recon.steps, self.cfg.accounts, crawl_report,
                                      intro, routes or None, inventory, confirmed), self.policy)
         graph.notes.extend(notes)

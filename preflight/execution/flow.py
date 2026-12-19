@@ -46,6 +46,11 @@ class Request:
     tenant_id: str | None
 
 
+def _obj(value: Any) -> dict[str, Any]:
+    """A JSON object, or an empty one: recordings and responses may hold lists or scalars."""
+    return value if isinstance(value, dict) else {}
+
+
 class Flow:
     def __init__(self, client: ApiClient, steps: list[Step]):
         self.client, self.steps = client, steps
@@ -106,7 +111,8 @@ class Flow:
             run.live[i] = ex
             self._learn(run, s.resp, ex.json())
             if is_login:
-                run.tokens[s.session or ""] = (ex.json() or {}).get("token", "")
+                token = _obj(ex.json()).get("token", "")
+                run.tokens[s.session or ""] = token if isinstance(token, str) else ""
         return run
 
     def request_for(self, run: Run, idx: int) -> Request:
@@ -117,12 +123,11 @@ class Flow:
     def quote_for(self, run: Run, idx: int, field_name: str) -> float | None:
         """The live price the server quoted: the earlier response field whose recorded value
         equals the recorded request amount."""
-        body = self.steps[idx].body or {}
-        recorded = body.get(field_name)
+        recorded = _obj(self.steps[idx].body).get(field_name)
         for j, ex in run.live.items():
-            for key, value in (self.steps[j].resp or {}).items():
+            for key, value in _obj(self.steps[j].resp).items():
                 if value == recorded and isinstance(value, (int, float)):
-                    live = (ex.json() or {}).get(key)
+                    live = _obj(ex.json()).get(key)
                     if isinstance(live, (int, float)):
                         return float(live)
         return None

@@ -63,10 +63,12 @@ class CheckContext:
             ex = self.client.call("POST", self.login_path,
                                   json={"email": acct.email, "password": acct.password},
                                   label=f"login {acct.name}", actor=acct.name)
-            data = ex.json() or {}
-            if not ex.ok or "token" not in data:
+            data = ex.json()
+            if not ex.ok or not isinstance(data, dict) or "token" not in data:
                 raise Inconclusive(f"cannot log in as {acct.name}: HTTP {ex.status}")
-            u = data["user"]
+            u = data.get("user")
+            if not isinstance(u, dict) or not all(k in u for k in ("id", "tenant_id", "role")):
+                raise Inconclusive(f"login as {acct.name} returned no user id, tenant and role")
             self._logins[acct.name] = Login(data["token"], u["id"], u["tenant_id"], u["role"])
         return self._logins[acct.name]
 

@@ -3,6 +3,8 @@
 A finding needs (1) the variation to violate the invariant in a first trial, (2) the normal flow in
 that trial to have behaved correctly (the negative control), and (3) a second, independent trial to
 violate it again. Anything else is "clean" or "inconclusive"; nothing unproven is reported.
+A bug inside a check is an "error" for that check only: the run moves on to the next one. Only
+the kill switch stops the run from inside a check.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from preflight.discovery.invariant_schema import CheckPlan
+from preflight.safety.killswitch import KillSwitchEngaged
 
 from .checks import REGISTRY
 from .client import Inconclusive
@@ -40,7 +43,7 @@ class Finding:
 @dataclass
 class Verdict:
     invariant_id: str
-    status: str  # finding | clean | inconclusive
+    status: str  # finding | clean | inconclusive | error
     reason: str
     finding: Finding | None = None
     trials: int = 0
@@ -58,6 +61,10 @@ def curl_repro(ex_evidence: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+def error_reason(exc: Exception) -> str:
+    return f"check error: {type(exc).__name__}: {exc}"[:300]
+
+
 def verify(ctx: CheckContext, plan: CheckPlan) -> Verdict:
     check = REGISTRY[plan.check]
     try:
@@ -70,9 +77,16 @@ def verify(ctx: CheckContext, plan: CheckPlan) -> Verdict:
         again: CheckResult = check(ctx, plan, False)
     except Inconclusive as exc:
         return Verdict(plan.invariant_id, "inconclusive", str(exc))
+    except KillSwitchEngaged:
+        raise
+    except Exception as exc:  # a bug in one check must not end the deploy cycle
+        return Verdict(plan.invariant_id, "error", error_reason(exc))
     if not again.violated:
         return Verdict(plan.invariant_id, "inconclusive",
                        "violated once but did not reproduce on the second trial", trials=2)
+    if not first.proof or not again.proof:
+        return Verdict(plan.invariant_id, "inconclusive",
+                       "the check reported a violation but recorded no evidence of it", trials=2)
     variation = first.proof[-1].evidence()
     finding = Finding(
         plan.invariant_id, plan.check, plan.method, plan.endpoint,
