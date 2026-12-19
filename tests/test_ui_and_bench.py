@@ -3,7 +3,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from bench.score import SEED_MAP, score, write_report
+from bench.score import score, write_report
 from preflight.discovery.invariants import propose_invariants
 from preflight.discovery.rulebook import Rulebook
 from preflight.llm import RecordedLLM
@@ -43,31 +43,77 @@ def test_state_and_human_actions(ui, api_map_dict):
     assert (out / "KILL").exists()
 
 
+def _ticket(tid, kind, *proof):
+    return {"id": tid, "kind": kind,
+            "evidence": {"proof": [{"method": m, "path": p} for m, p in proof], "control": []}}
+
+
+SEEDS_YAML = """seeds:
+- {id: S01, class: access_control, title: t, method: GET, endpoint: "/b/{id}", kinds: [tenant_isolation_read]}
+- {id: S08, class: business_logic, title: t, method: POST, endpoint: "/b/{id}/refunds", kinds: [refund_bound]}
+- {id: S12, class: injection, title: t12, method: GET, endpoint: /search, kinds: []}
+- {id: S15, class: data_exposure, title: t, method: GET, endpoint: "/b/{id}", kinds: [no_sensitive_exposure]}
+- {id: S17, class: shadow_api, title: t17, method: GET, endpoint: /debug, kinds: [no_sensitive_exposure]}
+- {id: S20, class: api_hygiene, title: t20, method: "*", endpoint: "*", kinds: [error_leak]}
+"""
+
+
 def test_scorer_matches_tickets_to_seeds(tmp_path):
     seeds = tmp_path / "seeds.yaml"
-    seeds.write_text("seeds:\n" + "\n".join(
-        f"  - {{id: S{i:02d}, class: {'injection' if i == 12 else 'access_control'}, title: t{i}}}"
-        for i in range(1, 21)))
-    (tmp_path / "tickets.json").write_text(json.dumps(
-        [{"id": "FIND-INV-01", "invariant_id": "INV-01"}, {"id": "FIND-INV-08", "invariant_id": "INV-08"},
-         {"id": "FIND-INV-99", "invariant_id": "INV-99"}]))
+    seeds.write_text(SEEDS_YAML)
+    (tmp_path / "tickets.json").write_text(json.dumps([
+        _ticket("FIND-INV-01", "refund_bound", ("POST", "/b/BK-1/refunds"), ("POST", "/b/BK-2/refunds")),
+        _ticket("FIND-INV-08", "no_sensitive_exposure", ("GET", "/b/BK-1"), ("GET", "/debug?x=1")),
+        _ticket("FIND-INV-99", "role_boundary", ("GET", "/admin")),
+    ]))
     (tmp_path / "state.json").write_text(json.dumps({"scoreboard": {"findings": 3, "resolved": 3,
                                                                       "false_positives_clean_build": 0}}))
     r = score(tmp_path, seeds)
-    assert r["found_ids"] == ["S08", "S15", "S17"] and r["found"] == 3 and r["total"] == 20
+    assert r["found_ids"] == ["S08", "S15", "S17"] and r["found"] == 3 and r["total"] == 6
+    assert r["matched"]["FIND-INV-08"] == ["S15", "S17"]  # one ticket, two seeds, both in its evidence
     assert r["unmatched_findings"] == ["FIND-INV-99"] and round(r["precision"], 2) == 0.67
-    assert any(m["id"] == "S12" and "out of MVP" in m["reason"] for m in r["misses"])
-    assert set(SEED_MAP) == {"INV-01", "INV-02", "INV-03", "INV-05", "INV-08"}
+    reasons = {m["id"]: m["reason"] for m in r["misses"]}
+    assert reasons["S12"] == "no check exists for this issue yet"
+    assert "tenant_isolation_read check exists" in reasons["S01"]
     report = tmp_path / "B.md"
     write_report(r, report)
     text = report.read_text()
-    assert "Not blind" in text and "S12" in text
+    assert "Not blind" in text and "S12" in text and "**3 / 6** (50%)" in text
+    assert "20 seeded" not in text and "8 property checks" not in text  # nothing hardcoded
+
+
+def test_scorer_needs_evidence_not_just_a_claim(tmp_path):
+    seeds = tmp_path / "seeds.yaml"
+    seeds.write_text(SEEDS_YAML)
+    (tmp_path / "tickets.json").write_text(json.dumps([
+        _ticket("A", "no_sensitive_exposure", ("GET", "/debug")),  # claims S15 too, but no booking request
+        _ticket("B", "refund_bound", ("GET", "/b/BK-1/refunds")),  # right path, wrong method
+        _ticket("C", "role_boundary", ("POST", "/b/BK-1/refunds")),  # right request, wrong kind
+        _ticket("D", "error_leak", ("PATCH", "/anything/at/all")),  # "*" seed matches any request
+    ]))
+    r = score(tmp_path, seeds)
+    assert r["matched"] == {"A": ["S17"], "B": [], "C": [], "D": ["S20"]}
+
+
+def test_scorer_handles_empty_and_malformed_seed_files(tmp_path):
+    (tmp_path / "tickets.json").write_text(json.dumps([_ticket("A", "refund_bound", ("POST", "/x"))]))
+    empty = tmp_path / "empty.yaml"
+    empty.write_text("")
+    r = score(tmp_path, empty)
+    assert r["ground_truth"] is True and r["total"] == 0 and r["found"] == 0
+    write_report(r, tmp_path / "B.md")  # no division by zero
+    assert "**0 / 0** (n/a)" in (tmp_path / "B.md").read_text()
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("issues: []\n")
+    with pytest.raises(ValueError, match="expected a top-level 'seeds:' list"):
+        score(tmp_path, bad)
 
 
 def test_scorer_degrades_gracefully_without_the_private_ground_truth(tmp_path):
-    (tmp_path / "tickets.json").write_text(json.dumps([{"id": "FIND-INV-01", "invariant_id": "INV-01"}]))
+    (tmp_path / "tickets.json").write_text(json.dumps([_ticket("A", "refund_bound", ("POST", "/x"))]))
     r = score(tmp_path, tmp_path / "missing" / "seeds.yaml")
-    assert r["ground_truth"] is False and r["total"] is None and r["found_ids"] == ["S08"]
+    assert r["ground_truth"] is False and r["total"] is None and r["found_ids"] == []
+    assert r["precision"] is None
     with pytest.raises(ValueError):
         write_report(r, tmp_path / "B.md")
     assert not (tmp_path / "B.md").exists()

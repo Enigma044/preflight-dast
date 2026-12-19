@@ -52,6 +52,7 @@ class Orchestrator:
         self.first_proof_s: float | None = None  # seconds from deploy detection to first proof
         self.false_positives: int | None = None
         self.checks: dict[str, Any] = {}
+        self.milestones: dict[str, dict[str, float]] = {}  # version -> milestone -> wall-clock time
         self.state = "IDLE"
 
     # -- bookkeeping ----------------------------------------------------------------------------
@@ -59,6 +60,12 @@ class Orchestrator:
         self.state = state
         self.rs.event(state, msg)
         self._publish()
+
+    def _mark(self, name: str, ts: float | None = None) -> None:
+        """Record the first time a milestone is reached for the current deploy (for metrics.json)."""
+        assert self.snapshot is not None
+        self.milestones.setdefault(self.snapshot.version, {}).setdefault(name, ts or time.time())
+        self.rs.set(milestones=self.milestones)
 
     def _on_wait(self, approval_id: str, label: str) -> None:
         self.rs.set(waiting_approval={"id": approval_id, "label": label})
@@ -105,6 +112,7 @@ class Orchestrator:
         try:
             snap = watcher.poll(self.client)
             self.snapshot, self.t_detect = snap, time.time()
+            self._mark("detected", self.t_detect)
             self._to("DETECTING", f"deploy detected: none -> {snap.version} (bundle {snap.bundle})")
             self._deploy_cycle()
             self._to("MONITORING", "waiting for the next deploy (the fix)")
@@ -161,7 +169,9 @@ class Orchestrator:
                              prompt_version=planned.prompt_version, plans=sorted(self.plans),
                              rejected=len(planned.rejected), unplanned=planned.unplanned)
         self._run_checks()
+        self._mark("checks_done")
         self._active_discovery()
+        self._mark("cycle_done")
 
     def _update_knowledge(self, active: bool) -> None:
         assert self.recon is not None and self.snapshot is not None
@@ -211,6 +221,7 @@ class Orchestrator:
             if verdict.finding:
                 if self.first_proof_s is None:
                     self.first_proof_s = round(time.time() - self.t_detect, 1)
+                self._mark("first_finding")
                 self._to("REPORTING", f"{inv}: violated twice with a passing control; filing a ticket")
                 tri = triage([verdict.finding])[0]
                 self.tickets.file(tri, plan, self.snapshot.version, time.time() - self.t_detect)
@@ -231,6 +242,7 @@ class Orchestrator:
     def _retest_cycle(self, snap: watcher.Snapshot) -> None:
         old = self.snapshot
         self.snapshot, self.t_detect = snap, time.time()
+        self._mark("detected", self.t_detect)
         self._to("DETECTING", f"deploy detected: {old.version if old else '?'} -> {snap.version} "
                               f"(bundle {'changed' if old and old.bundle != snap.bundle else 'same'})")
         previous = self.recon.amap.keys() if self.recon else set()
@@ -248,7 +260,9 @@ class Orchestrator:
             self._to("RETESTING", f"{t['id']}: {result}")
         if self.cfg.post_fix_sweep:
             self._sweep()
+        self._mark("checks_done")
         self._active_discovery()
+        self._mark("cycle_done")
         left = len(self.tickets.open_tickets())
         self._to("DONE", f"{len(self.tickets.all()) - left} of {len(self.tickets.all())} tickets resolved"
                          f"; {left} still open")

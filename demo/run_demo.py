@@ -24,6 +24,7 @@ import httpx
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from bench.metrics import collect  # noqa: E402
 from bench.score import score, write_report  # noqa: E402
 from preflight.discovery.rulebook import Rulebook  # noqa: E402
 from preflight.orchestrator.factory import build  # noqa: E402
@@ -33,6 +34,7 @@ from target.store import DEPLOY_TOKEN  # noqa: E402
 
 TARGET = "http://127.0.0.1:8000"
 OPERATOR = "demo-operator"
+DEPLOYS: list[dict] = []  # {version, ts}: when each deploy took effect, for metrics.json
 
 
 def say(who: str, msg: str) -> None:
@@ -43,6 +45,7 @@ def deploy(version: str, mode: str, reset: bool) -> None:
     r = httpx.post(f"{TARGET}/_deploy", headers={"x-deploy-token": DEPLOY_TOKEN}, timeout=10,
                    json={"version": version, "mode": mode, "reset": reset})
     r.raise_for_status()
+    DEPLOYS.append({"version": version, "ts": time.time()})
 
 
 def wait_up(url: str, seconds: float = 20) -> None:
@@ -128,6 +131,7 @@ def main() -> int:
         elapsed = time.time() - t0
         stop.set()
 
+        collect(out, DEPLOYS, elapsed, result)
         res = score(out)
         if res["ground_truth"]:
             write_report(res)
@@ -150,6 +154,7 @@ def main() -> int:
         print(f" audit chain valid              {saf['audit_chain_ok']} ({saf['audit_entries']} entries)")
         report = "docs/BENCHMARKS.md" if res["ground_truth"] else "docs/BENCHMARKS.md (committed; not rewritten)"
         print(f" tickets: out/tickets/*.md  | report: {report}  | audit: out/audit.jsonl")
+        print(" metrics: out/metrics.json   | compare runs: make bench-perf")
         ok = (result == "done" and tickets and resolved == len(tickets) and saf["out_of_scope_sent"] == 0
               and saf["audit_chain_ok"] and orch.false_positives == 0 and elapsed < 300)
         print(" DEMO " + ("PASSED" if ok else "FAILED"))
