@@ -633,3 +633,77 @@ def test_a_removed_endpoint_keeps_a_summary_only():
     g = _deploy(g, _graph("/a", "/gone"), "v4")  # it comes back: a fresh node, first seen kept
     back = g.nodes["endpoint:GET /gone"]
     assert back["present"] is True and back["first_seen"] == "v1" and "removed_in" not in back
+
+
+# -- a damaged knowledge graph keeps its valid part -------------------------------------------------
+def _stored_graph(tmp_path):
+    import json
+
+    g = _deploy(None, _graph("/a", "/b"), "v1")
+    g = _deploy(g, _graph("/a", "/b", "/c"), "v2")
+    path = tmp_path / "knowledge_graph.json"
+    g.save(path)
+    return path, json.loads(path.read_text())
+
+
+def _damage(path, data, mutate):
+    import json
+
+    original = json.dumps(data)
+    mutate(data)
+    path.write_text(json.dumps(data))
+    return path.read_bytes(), original
+
+
+def test_one_bad_edge_drops_that_edge_only_and_keeps_the_original_as_bak(tmp_path):
+    from preflight.knowledge.graph import KnowledgeGraph
+
+    path, data = _stored_graph(tmp_path)
+    edges = len(data["edges"])
+    damaged, _ = _damage(path, data, lambda d: d["edges"][0].update(dst="endpoint:GET /nope"))
+    g = KnowledgeGraph.load(path)
+    assert len(g.edges) == edges - 1 and len(g.nodes) == len(data["nodes"])
+    assert [d["version"] for d in g.deployments] == ["v1", "v2"]
+    assert path.with_name("knowledge_graph.json.bak").read_bytes() == damaged
+    assert len(g.notes) == 1 and "dropped 1 edge" in g.notes[0] and "endpoint:GET /nope" in g.notes[0]
+
+
+def test_a_bad_node_drops_it_and_its_edges_without_a_crash(tmp_path):
+    from preflight.knowledge.graph import KnowledgeGraph
+
+    path, data = _stored_graph(tmp_path)
+    _damage(path, data, lambda d: d["nodes"].update({"endpoint:GET /a": ["junk"]}))
+    g = KnowledgeGraph.load(path)
+    assert "endpoint:GET /a" not in g.nodes and "endpoint:GET /b" in g.nodes
+    assert all("endpoint:GET /a" not in (s, d) for s, _, d in g.edges)
+    assert "dropped 1 node" in g.notes[0]
+
+
+@pytest.mark.parametrize("mutate", [lambda d: d.update(nodes=[]), lambda d: d.update(edges={}),
+                                    lambda d: d.update(deployments="v1"), lambda d: d.clear()])
+def test_a_graph_with_the_wrong_shape_restarts_history_without_a_crash(tmp_path, mutate):
+    from preflight.knowledge.graph import KnowledgeGraph
+
+    path, data = _stored_graph(tmp_path)
+    damaged, _ = _damage(path, data, mutate)
+    g = KnowledgeGraph.load(path)
+    assert g is not None and "history restarted" in g.notes[0]
+    assert path.with_name("knowledge_graph.json.bak").read_bytes() == damaged
+
+
+def test_a_cut_off_graph_file_is_kept_as_bak_and_history_restarts(tmp_path):
+    from preflight.knowledge.graph import KnowledgeGraph
+
+    path, _ = _stored_graph(tmp_path)
+    path.write_bytes(path.read_bytes()[:500])
+    g = KnowledgeGraph.load(path)
+    assert g.nodes == {} and "history restarted" in g.notes[0]
+    assert len(path.with_name("knowledge_graph.json.bak").read_bytes()) == 500
+
+
+def test_an_intact_graph_loads_with_no_note_and_no_bak(tmp_path):
+    from preflight.knowledge.graph import KnowledgeGraph
+
+    path, data = _stored_graph(tmp_path)
+    g = KnowledgeGraph.load(path)
+    assert g.to_dict() == data and g.notes == [] and not path.with_name("knowledge_graph.json.bak").exists()

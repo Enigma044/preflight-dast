@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -102,36 +103,100 @@ class KnowledgeGraph:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> KnowledgeGraph:
+        g, dropped = cls._read(data)
+        if dropped:
+            raise GraphError(f"bad {dropped[0][0]} {dropped[0][1]}")
+        return g
+
+    @classmethod
+    def _read(cls, data: Any) -> tuple[KnowledgeGraph, list[tuple[str, str]]]:
+        """The valid part of a stored graph, and the (kind, id) of each item left out. Raises GraphError
+        when ``data`` is not a graph at all."""
         if not isinstance(data, dict) or data.get("schema") != SCHEMA:
             found = data.get("schema") if isinstance(data, dict) else None
             raise GraphError(f"unsupported graph schema {found!r}")
-        g = cls(deployments=list(data["deployments"]), notes=list(data.get("notes", [])))
-        for nid, attrs in data["nodes"].items():
-            if attrs.get("kind") not in NODE_KINDS or nid != f"{attrs['kind']}:{attrs['name']}":
-                raise GraphError(f"bad node {nid!r}")
-            g.nodes[nid] = dict(attrs)
-        for e in data["edges"]:
-            e = dict(e)
-            src, kind, dst = e.pop("src"), e.pop("kind"), e.pop("dst")
-            g.edge(src, kind, dst, **e)
-        return g
+        nodes, edges, deps, notes = (data.get(k) for k in ("nodes", "edges", "deployments", "notes"))
+        if not (isinstance(nodes, dict) and isinstance(edges, list) and isinstance(deps, list)
+                and isinstance(notes, list | None)):
+            raise GraphError("graph sections have the wrong type")
+        g = cls(notes=[n for n in notes or () if isinstance(n, str)])
+        dropped: list[tuple[str, str]] = []
+        for d in deps:
+            if _valid_deployment(d):
+                g.deployments.append(d)
+            else:
+                dropped.append(("deployment", repr(d)))
+        for nid, attrs in nodes.items():
+            if _valid_node(nid, attrs):
+                g.nodes[nid] = dict(attrs)
+            else:
+                dropped.append(("node", str(nid)))
+        for raw in edges:
+            try:
+                e = dict(raw)
+                src, kind, dst = e.pop("src"), e.pop("kind"), e.pop("dst")
+                g.edge(src, kind, dst, **e)
+            except (GraphError, KeyError, TypeError, ValueError):
+                dropped.append(("edge", " ".join(str(raw.get(k)) for k in ("src", "kind", "dst"))
+                                if isinstance(raw, dict) else repr(raw)))
+        return g, dropped
 
     def save(self, path: Path | str) -> None:
         replace_file(Path(path), json.dumps(self.to_dict(), indent=1, sort_keys=True) + "\n")
 
     @classmethod
     def load(cls, path: Path | str) -> KnowledgeGraph | None:
-        """The stored graph, or None when there is none. A damaged file starts a fresh history,
-        with a note saying why; it never stops the run."""
+        """The stored graph, or None when there is none. A damaged file never stops the run: the valid
+        part is loaded, a note says what was dropped, and the file as it was is kept as ``<name>.bak``
+        (the next save replaces it). A file that is not a graph at all starts a fresh history."""
         p = Path(path)
         if not p.exists():
             return None
+        bak = p.with_name(p.name + ".bak")
         try:
-            return cls.from_dict(json.loads(read_file(p)))
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+            g, dropped = cls._read(json.loads(read_file(p)))
+        except (OSError, ValueError) as exc:  # GraphError and bad UTF-8 are ValueErrors
             fresh = cls()
-            fresh.notes.append(f"stored graph unreadable, history restarted: {type(exc).__name__}")
+            fresh.notes.append(f"stored graph unreadable, history restarted: {type(exc).__name__}"
+                               f"{_keep_original(p, bak)}")
             return fresh
+        if dropped:
+            g.notes.append(f"stored graph damaged, kept the valid part: dropped {_describe(dropped)}"
+                           f"{_keep_original(p, bak)}")
+        return g
+
+
+def _valid_deployment(d: Any) -> bool:
+    return (isinstance(d, dict) and isinstance(d.get("version"), str)
+            and isinstance(d.get("shapes", {}), dict))
+
+
+def _valid_node(nid: Any, attrs: Any) -> bool:
+    if not (isinstance(attrs, dict) and attrs.get("kind") in NODE_KINDS and isinstance(attrs.get("name"), str)
+            and nid == f"{attrs['kind']}:{attrs['name']}"):
+        return False
+    # merge sorts the old graph's parameters by these, so they must be strings
+    return attrs["kind"] != "parameter" or all(isinstance(attrs.get(k), str)
+                                               for k in ("location", "param", "type"))
+
+
+def _describe(dropped: list[tuple[str, str]]) -> str:
+    """For example ``1 node (role:x), 2 edges (a, b)``. At most three ids per kind, each cut short."""
+    parts = []
+    for kind in ("deployment", "node", "edge"):
+        ids = [i for k, i in dropped if k == kind]
+        if ids:
+            shown = ", ".join(i[:100] for i in ids[:3]) + (", ..." if len(ids) > 3 else "")
+            parts.append(f"{len(ids)} {kind}{'s' if len(ids) > 1 else ''} ({shown})")
+    return ", ".join(parts)
+
+
+def _keep_original(p: Path, bak: Path) -> str:
+    try:
+        shutil.copyfile(p, bak)
+    except OSError as exc:
+        return f"; could not keep the original ({type(exc).__name__})"
+    return f"; original kept as {bak.name}"
 
 
 # ------------------------------------------------------------------------------------ merging
@@ -175,7 +240,7 @@ def merge(previous: KnowledgeGraph | None, current: KnowledgeGraph, version: str
         _carry_personas(prev, merged)
 
     shapes = {nid: shape_hash(merged, nid) for nid in sorted(now)}
-    old_shapes = base["shapes"] if base else {}
+    old_shapes = base.get("shapes", {}) if base else {}
     for d in history:
         merged.node("deployment", d["version"], bundle=d.get("bundle", ""),
                     detected_at=d.get("detected_at", ""), previous=d.get("previous"))
