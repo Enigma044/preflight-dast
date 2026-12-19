@@ -1104,3 +1104,44 @@ def test_an_unusable_har_stops_the_cli_before_any_request(tmp_path):
     cfg["inputs"]["har"] = str(tmp_path / "bad.har")  # absolute, so root-relative resolution keeps it
     r = _orchestrator_cli("--config", str(_write_config(tmp_path, cfg)))
     assert r.returncode == 2 and "Traceback" not in r.stderr and "inputs.har" in r.stderr
+
+
+# -- the two entry points that had no test -----------------------------------------------------------
+def test_gen_data_main_writes_inputs_the_run_can_use(tmp_path, monkeypatch, fresh_world):
+    import json
+    from datetime import timedelta
+
+    from preflight.recon.har_parser import load_steps
+    from target import gen_data
+
+    monkeypatch.setattr(gen_data, "OUT", tmp_path / "data")
+    gen_data.main()
+    out = tmp_path / "data"
+    first = {n: (out / n).read_bytes() for n in ("access_30d.jsonl", "access_90d.jsonl", "routes.json")}
+    recent = [json.loads(x) for x in first["access_30d.jsonl"].splitlines()]
+    full = [json.loads(x) for x in first["access_90d.jsonl"].splitlines()]
+    cutoff = (gen_data.ANCHOR - timedelta(days=30)).isoformat().replace("+00:00", "Z")
+    assert recent == [r for r in full if r["ts"] >= cutoff] and len(full) > len(recent) > 0
+    skipped = []
+    assert len(load_steps(out / "journeys.har", skipped)) > 30 and skipped == []
+    routes = json.loads(first["routes.json"])
+    assert routes["version"] == "v1.0.0"
+    assert [(r["method"], r["path"], r["name"]) for r in routes["routes"]] == gen_data.flat_routes()
+    gen_data.main()  # same seed, same logs and routes (the HAR's session tokens are random)
+    assert {n: (out / n).read_bytes() for n in first} == first
+
+
+def test_python_m_target_serves_the_app_on_loopback_only(monkeypatch):
+    import importlib
+    import runpy
+
+    import uvicorn
+
+    seen = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: seen.update(app=app, **kw))
+    runpy.run_module("target", run_name="__main__")
+    module, attr = seen.pop("app").split(":")
+    from target.app import app
+
+    assert getattr(importlib.import_module(module), attr) is app
+    assert seen == {"host": "127.0.0.1", "port": 8000}

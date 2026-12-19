@@ -1,6 +1,7 @@
 """Generate synthetic traffic for the target: 30/90-day access logs and a HAR of normal journeys.
 
-Output (git-ignored) goes to ``target/data/``. Deterministic: same seed, same files. Fake data only.
+Output (git-ignored) goes to ``target/data/``. Deterministic: same seed, same logs and routes (the
+HAR differs only in its random session tokens). Fake data only.
 Run: ``python -m target.gen_data``.
 
 Shape of the logs (what inventory should later discover):
