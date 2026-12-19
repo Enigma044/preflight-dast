@@ -289,3 +289,91 @@ def test_reading_the_rulebook_waits_for_a_write_in_progress(tmp_path):
     t0 = time.monotonic()
     assert book.awaiting_confirmation() == ["INV-01", "INV-02"]
     assert time.monotonic() - t0 >= 0.25
+
+
+# -- torn audit line ------------------------------------------------------------------------------
+def _gateway(policy, out):
+    from preflight.safety.gateway import Gateway
+
+    return Gateway(out_dir=out, scope_path=policy / "scope.yaml", limits_path=policy / "limits.yaml",
+                   reserved_path=policy / "reserved_actions.yaml")
+
+
+def _log_with_torn_tail(out):
+    """Three good entries, then a crash part-way through writing the fourth."""
+    import json
+
+    from preflight.safety.audit import AuditLog
+
+    log = AuditLog(out / "audit.jsonl")
+    for i in range(3):
+        log.append("request", i=i)
+    whole = json.dumps({"seq": 4, "ts": 1.0, "event": "request", "data": {"i": 3}, "prev": "x", "hash": "y"})
+    with (out / "audit.jsonl").open("a") as fh:
+        fh.write(whole[:25])  # no newline: the process died mid-write
+    return whole[:25]
+
+
+def test_a_torn_last_audit_line_is_set_aside_and_the_gateway_starts(policy, tmp_path):
+    import json
+
+    from preflight.safety.audit import AuditLog
+
+    out = tmp_path / "out"
+    out.mkdir()
+    torn = _log_with_torn_tail(out)
+    gw = _gateway(policy, out)
+    try:
+        assert not gw.killswitch.is_engaged()
+        assert (out / "audit.jsonl.torn").read_text() == torn
+        events = [json.loads(x) for x in (out / "audit.jsonl").read_text().splitlines()]
+        assert [e["event"] for e in events][3:5] == ["recovered_torn_line", "gateway_start"]
+        assert events[3]["data"]["bytes"] == len(torn) and AuditLog.verify(out / "audit.jsonl").ok
+    finally:
+        gw.close()
+
+
+def test_a_broken_line_in_the_middle_of_the_audit_chain_still_trips_the_kill_switch(policy, tmp_path):
+    from preflight.safety.audit import AuditLog
+    from preflight.safety.errors import PolicyError
+
+    out = tmp_path / "out"
+    log = AuditLog(out / "audit.jsonl")
+    for i in range(3):
+        log.append("request", i=i)
+    lines = (out / "audit.jsonl").read_text().splitlines()
+    lines[1] = lines[1][:30]
+    (out / "audit.jsonl").write_text("\n".join(lines) + "\n")
+    with pytest.raises(PolicyError, match="failed verification"):
+        _gateway(policy, out)
+    assert not (out / "audit.jsonl.torn").exists()
+
+
+def test_a_cut_last_entry_that_the_head_file_already_recorded_is_tampering(policy, tmp_path):
+    import json
+
+    from preflight.safety.audit import AuditLog
+    from preflight.safety.errors import PolicyError
+
+    out = tmp_path / "out"
+    log = AuditLog(out / "audit.jsonl")
+    for i in range(4):
+        log.append("request", i=i)
+    text = (out / "audit.jsonl").read_text()
+    (out / "audit.jsonl").write_text(text[:-40])  # someone cut the end of entry 4, which was acknowledged
+    assert json.loads((out / "audit.jsonl.head").read_text())["seq"] == 4
+    with pytest.raises(PolicyError, match="failed verification"):
+        _gateway(policy, out)
+
+
+def test_each_audit_entry_is_one_write_and_is_synced_to_disk(monkeypatch, tmp_path):
+    import os
+
+    from preflight.safety import audit
+
+    writes, syncs, real_write = [], [], os.write
+    monkeypatch.setattr(audit.os, "write", lambda fd, b: writes.append(b) or real_write(fd, b))
+    monkeypatch.setattr(audit.os, "fsync", lambda fd: syncs.append(fd))
+    log = audit.AuditLog(tmp_path / "audit.jsonl")
+    log.append("request", body="x" * 20_000)  # larger than a buffered writer's chunk
+    assert len(writes) == 1 and writes[0].endswith(b"\n") and len(syncs) == 1

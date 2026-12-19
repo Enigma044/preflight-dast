@@ -25,6 +25,7 @@ health state. They share the kill switch, the policy check and the audit log.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import ipaddress
 import itertools
 import json
@@ -327,12 +328,16 @@ class Gateway:
         out = Path(out_dir)
         self._clock, self._sleep, self._resolver = clock, sleep, resolver
         self.killswitch = KillSwitch(out / "KILL")
+        torn = AuditLog.set_aside_torn_tail(out / "audit.jsonl")  # a crash mid-write, nothing else
         chain = AuditLog.verify(out / "audit.jsonl")
         if not chain.ok:
             self.killswitch.engage(f"audit log tampered: {chain.error}", by="gateway")
             raise PolicyError(f"audit log failed verification ({chain.error}). Keep {out} as evidence and "
                               "start the next run with an empty out_dir")
         self.audit = AuditLog(out / "audit.jsonl", wall_clock)
+        if torn:
+            self.audit.append("recovered_torn_line", bytes=len(torn), sha256=hashlib.sha256(torn).hexdigest(),
+                              moved_to="audit.jsonl.torn")
         try:
             llm_limits = self._load_policies(Path(scope_path), Path(limits_path), Path(reserved_path))
         except PolicyError as exc:

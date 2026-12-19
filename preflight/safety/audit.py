@@ -7,12 +7,19 @@ any line breaks the chain, which ``verify`` detects.
 The chain alone cannot show that its end was cut off, so the newest ``seq`` and ``hash`` are also kept in
 ``<name>.head`` next to the log, and a running process can pass its own ``head`` to ``verify``. Someone who
 can rewrite both files can still forge a whole log between runs; that needs a signing key or a remote copy.
+
+Each entry reaches the file in one ``write`` call and is synced to disk before ``append`` returns, so a
+request is in the log before it is sent, even across a power cut. A process killed during that call can
+still leave a partial last line with no newline. ``set_aside_torn_tail`` moves only that line to
+``<name>.torn`` at start-up; any other damage still fails ``verify``, and a cut entry the head file had
+already recorded counts as tampering.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -26,6 +33,7 @@ __all__ = ["GENESIS", "REDACTED", "AuditLog", "Head", "Verification", "redact_he
            "redact_text", "redact_url"]
 
 GENESIS = "0" * 64
+_APPEND_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)  # O_BINARY: Windows
 Head = tuple[int, str]  # (seq, hash) of an entry
 
 
@@ -91,11 +99,42 @@ class AuditLog:
             digest = _digest(self._prev, seq, ts, event, data)
             rec = {"seq": seq, "ts": ts, "event": event, "data": data,
                    "prev": self._prev, "hash": digest}
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            line = (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8")
+            fd = os.open(self.path, _APPEND_FLAGS, 0o600)
+            try:
+                if os.write(fd, line) != len(line):
+                    raise OSError(f"short write to {self.path.name}")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             self._seq, self._prev = seq, digest
             replace_file(self._head_path, json.dumps({"seq": seq, "hash": digest}))
             return rec
+
+    @classmethod
+    def set_aside_torn_tail(cls, path: Path | str) -> bytes:
+        """If the last line was cut off mid-write (no newline, not valid JSON), move it to ``<name>.torn``
+        and return it. Returns b"" and changes nothing otherwise."""
+        p = Path(path)
+        if not p.exists():
+            return b""
+        data = p.read_bytes()
+        if not data or data.endswith(b"\n"):
+            return b""
+        cut = data.rfind(b"\n") + 1
+        tail = data[cut:]
+        try:
+            json.loads(tail)
+            return b""  # a whole entry missing only its newline: leave it for verify to judge
+        except ValueError:
+            pass
+        with p.with_name(p.name + ".torn").open("ab") as fh:
+            fh.write(tail)
+            fh.flush()
+            os.fsync(fh.fileno())
+        with p.open("r+b") as fh:
+            fh.truncate(cut)
+        return tail
 
     @classmethod
     def verify(cls, path: Path | str, expected_head: Head | None = None) -> Verification:
