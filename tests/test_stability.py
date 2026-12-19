@@ -1,5 +1,7 @@
 """Issue 2: no single fault may crash, hang or wedge a run. Each test reproduces one fault."""
 
+from pathlib import Path
+
 import pytest
 
 from preflight.discovery.invariant_schema import CheckPlan
@@ -10,6 +12,8 @@ from preflight.execution.oracle import Account, CheckContext, CheckResult
 from preflight.execution.verifier import verify
 from preflight.recon.har_parser import Step
 from preflight.safety.killswitch import KillSwitchEngaged
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def _plan():
@@ -137,3 +141,88 @@ def test_an_error_in_the_role_crawl_or_introspection_is_noted_not_fatal(monkeypa
     monkeypatch.setattr(knowledge, "crawl", killed)
     with pytest.raises(KillSwitchEngaged):
         keeper.active(recon, [], notes)
+
+
+# -- approval queue lock --------------------------------------------------------------------------
+_HOLD_LOCK_THEN_DIE = """
+import os, signal, sys
+from preflight.safety.approval import ApprovalQueue
+q = ApprovalQueue(sys.argv[1])
+cm = q._locked()
+cm.__enter__()
+os.kill(os.getpid(), signal.SIGKILL)  # crash while holding the lock
+"""
+
+
+@pytest.mark.skipif(not hasattr(__import__("signal"), "SIGKILL"), reason="needs SIGKILL (POSIX)")
+def test_a_process_that_crashed_holding_the_approval_lock_does_not_block_the_run(tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    from preflight.safety.approval import ApprovalQueue
+
+    path = tmp_path / "approvals.json"
+    proc = subprocess.run([sys.executable, "-c", _HOLD_LOCK_THEN_DIE, str(path)], cwd=ROOT)
+    assert proc.returncode != 0  # it really died inside the lock
+    t0 = time.monotonic()
+    rec = ApprovalQueue(path).request("refund", "POST", "http://127.0.0.1:8000/x", "fp", "agent", "test")
+    assert rec["status"] == "pending" and time.monotonic() - t0 < 1.0
+
+
+def test_a_live_holder_slower_than_three_seconds_is_waited_for_not_a_timeout(tmp_path):
+    import threading
+    import time
+
+    from preflight.safety.approval import ApprovalQueue
+
+    q = ApprovalQueue(tmp_path / "approvals.json")
+    held = threading.Event()
+
+    def slow_holder():
+        with q._locked():
+            held.set()
+            time.sleep(3.3)
+
+    threading.Thread(target=slow_holder, daemon=True).start()
+    held.wait()
+    t0 = time.monotonic()
+    rec = q.request("refund", "POST", "http://127.0.0.1:8000/x", "fp", "agent", "test")
+    assert rec["status"] == "pending" and time.monotonic() - t0 >= 3.0
+
+
+def test_a_busy_approvals_file_reads_as_not_decided_yet(monkeypatch, tmp_path):
+    from preflight.safety import approval
+
+    q = approval.ApprovalQueue(tmp_path / "approvals.json")
+    rid = q.request("refund", "POST", "http://127.0.0.1:8000/x", "fp", "agent", "test")["id"]
+
+    def busy(path):
+        raise PermissionError("file is being replaced")
+
+    monkeypatch.setattr(approval, "read_file", busy)
+    assert q.get(rid) is None and q.pending() == [] and q.is_approved(rid, "fp") is False
+
+
+_COUNT_UNDER_LOCK = """
+import sys
+from pathlib import Path
+from preflight.safety.files import locked
+counter = Path(sys.argv[1])
+for _ in range(50):
+    with locked(counter.with_suffix(".lock")):
+        n = int(counter.read_text())
+        counter.write_text(str(n + 1))
+"""
+
+
+def test_the_file_lock_keeps_processes_out_of_each_others_read_modify_write(tmp_path):
+    import subprocess
+    import sys
+
+    counter = tmp_path / "n.txt"
+    counter.write_text("0")
+    procs = [subprocess.Popen([sys.executable, "-c", _COUNT_UNDER_LOCK, str(counter)], cwd=ROOT)
+             for _ in range(4)]
+    assert [p.wait(timeout=60) for p in procs] == [0, 0, 0, 0]
+    assert counter.read_text() == "200"  # no lost update

@@ -12,11 +12,9 @@ fails the build if ``approve`` or ``human_release`` is called from agent code.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import math
-import os
 import re
 import sys
 import time
@@ -27,7 +25,7 @@ from typing import Any
 
 import yaml
 
-from .files import read_file, replace_file
+from .files import locked, read_file, replace_file
 
 _AGENT_LIKE = re.compile(r"^(agent|bot|preflight|system|auto|llm|orchestrator)", re.IGNORECASE)
 _AGENT_WORDS = frozenset({"agent", "ai", "assistant", "auto", "automation", "bot", "claude", "cron",
@@ -137,14 +135,14 @@ class ApprovalQueue:
             return dict(rec)
 
     def get(self, approval_id: str) -> dict | None:
-        rec = self._load().get(approval_id)
+        rec = self._peek().get(approval_id)
         return dict(rec) if rec else None
 
     def pending(self) -> list[dict]:
-        return [r for r in self._load().values() if r["status"] == "pending" and self._live(r)]
+        return [r for r in self._peek().values() if r["status"] == "pending" and self._live(r)]
 
     def is_approved(self, approval_id: str, fp: str) -> bool:
-        return self._usable(self._load().get(approval_id), fp)
+        return self._usable(self._peek().get(approval_id), fp)
 
     def claim(self, approval_id: str, fp: str) -> dict | None:
         """Check and spend an approval in one step. Returns the record, or None if it cannot be used."""
@@ -203,35 +201,19 @@ class ApprovalQueue:
         except (FileNotFoundError, ValueError):
             return {}  # missing or corrupt: nothing is approved
 
+    def _peek(self) -> dict[str, dict]:
+        """An unlocked read for pollers. A file still busy after read_file's retries reads as "nothing
+        decided yet", so the caller polls again. Writers use _load under the lock and never see this."""
+        try:
+            return self._load()
+        except PermissionError:
+            return {}
+
     def _save(self, items: dict) -> None:
         replace_file(self.path, json.dumps(items, indent=1))
 
-    @contextlib.contextmanager
     def _locked(self):
-        lock = self.path.with_suffix(".lock")
-        deadline = time.monotonic() + 3
-        while True:
-            try:
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.close(fd)
-                break
-            except (FileExistsError, PermissionError):  # PermissionError: Windows, delete still pending
-                with contextlib.suppress(OSError):
-                    if time.time() - lock.stat().st_mtime > 10:  # stale lock
-                        lock.unlink()
-                if time.monotonic() > deadline:
-                    raise TimeoutError("approval queue is locked") from None
-                time.sleep(0.02)
-        try:
-            yield
-        finally:
-            for _ in range(50):
-                try:
-                    lock.unlink(missing_ok=True)
-                    break
-                except PermissionError:  # Windows: a waiter is looking at the lock file
-                    time.sleep(0.01)
-
+        return locked(self.path.with_suffix(".lock"))
 
 def main(argv: list[str] | None = None) -> int:
     """CLI for the human operator: list | approve ID --by NAME | deny ID --by NAME [--out DIR]."""
