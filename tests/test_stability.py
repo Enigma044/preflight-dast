@@ -582,3 +582,54 @@ def test_the_mail_sink_keeps_only_the_newest_messages(fresh_world):
     assert len(fresh_world.mail) == identity.MAIL_KEEP
     assert fresh_world.mail[-1]["subject"] == f"message {identity.MAIL_KEEP + 49}"
     assert fresh_world.mail[0]["subject"] == "message 50"
+
+
+# -- knowledge_graph.json does not grow forever -----------------------------------------------------
+def _graph(*paths, extra=None):
+    from preflight.knowledge.graph import KnowledgeGraph
+
+    g = KnowledgeGraph()
+    for p in paths:
+        g.node("endpoint", f"GET {p}", method="GET", path=p, needs_auth=True, allowed_methods=["GET"],
+               statuses=[200], response_fields=["id", "name"], sources=["har", "router"], hits_30d=3,
+               router_name=p.strip("/") or "index", **(extra or {}))
+    return g
+
+
+def _deploy(stored, current, version):
+    """One deploy cycle as the orchestrator runs it: a passive merge, then the active one."""
+    from preflight.knowledge.graph import merge
+
+    return merge(merge(stored, current, version, active=False), current, version, active=True)
+
+
+def test_only_the_last_two_deployments_keep_their_endpoint_shapes():
+    g = None
+    for v in ("v1", "v2", "v3", "v4"):
+        g = _deploy(g, _graph("/a", "/b"), v)
+    assert [("shapes" in d) for d in g.deployments] == [False, False, True, True]
+    assert all(set(d) >= {"version", "added", "removed", "changed", "notes"} for d in g.deployments)
+
+
+def test_the_diff_is_still_right_after_older_shapes_are_dropped():
+    g = None
+    for v in ("v1", "v2", "v3"):
+        g = _deploy(g, _graph("/a", "/b"), v)
+    # v4 adds /c and changes /a. The active re-merge of v4 diffs against v3 again, so v3 keeps its shapes.
+    changed = _graph("/b", "/c")
+    changed.node("endpoint", "GET /a", method="GET", path="/a", needs_auth=False, allowed_methods=["GET"])
+    g = _deploy(g, changed, "v4")
+    last = g.deployments[-1]
+    assert (last["added"], last["removed"], last["changed"]) == (["endpoint:GET /c"], [], ["endpoint:GET /a"])
+
+
+def test_a_removed_endpoint_keeps_a_summary_only():
+    g = _deploy(None, _graph("/a", "/gone"), "v1")
+    g = _deploy(g, _graph("/a"), "v2")
+    g = _deploy(g, _graph("/a"), "v3")
+    gone = g.nodes["endpoint:GET /gone"]
+    assert gone == {"kind": "endpoint", "name": "GET /gone", "method": "GET", "path": "/gone",
+                    "first_seen": "v1", "last_seen": "v1", "present": False, "removed_in": "v2"}
+    g = _deploy(g, _graph("/a", "/gone"), "v4")  # it comes back: a fresh node, first seen kept
+    back = g.nodes["endpoint:GET /gone"]
+    assert back["present"] is True and back["first_seen"] == "v1" and "removed_in" not in back

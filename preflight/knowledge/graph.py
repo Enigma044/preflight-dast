@@ -6,11 +6,14 @@ holds names, shapes and statuses. It never holds credentials, tokens, emails or 
 ``merge`` folds the graph built for a new deployment into the stored one:
 
 * an endpoint keeps the version it was first seen in, and gets the current one as last seen;
-* an endpoint that disappears stays in the graph with ``present: false`` and ``removed_in``;
+* an endpoint that disappears stays in the graph with ``present: false`` and ``removed_in``, as a
+  summary only (``REMOVED_KEEP``): its old attributes describe nothing that exists any more;
 * active evidence (role crawl, introspection) from an earlier deploy is carried forward for an
   endpoint whose shape did not change, and says which deploy it came from;
 * the deployment list records what was added, removed or changed. Re-running the same version
-  replaces its entry, so a rerun is idempotent.
+  replaces its entry, so a rerun is idempotent. Only the last two entries keep their endpoint
+  ``shapes``: the next diff needs the last one, and the re-merge of the same version (the active
+  pass after the passive one) diffs against the one before it. Older shapes are never read again.
 """
 
 from __future__ import annotations
@@ -34,6 +37,8 @@ EDGE_KINDS = frozenset({
 ACTIVE_ATTRS = ("allowed_methods", "needs_auth", "auth_basis", "anonymous_access", "anonymous_status",
                 "exists")
 ACTIVE_EDGES = frozenset({"can_call", "denied"})
+# What a removed endpoint keeps, so the file does not grow with every endpoint that ever existed.
+REMOVED_KEEP = ("kind", "name", "method", "path", "first_seen", "last_seen", "present", "removed_in")
 
 
 class GraphError(ValueError):
@@ -165,7 +170,7 @@ def merge(previous: KnowledgeGraph | None, current: KnowledgeGraph, version: str
         node = dict(prev.nodes[nid])
         if node.get("present", True):
             node.update(present=False, removed_in=version)
-        merged.nodes[nid] = node
+        merged.nodes[nid] = {k: node[k] for k in REMOVED_KEEP if k in node}
     if not active:
         _carry_personas(prev, merged)
 
@@ -180,7 +185,8 @@ def merge(previous: KnowledgeGraph | None, current: KnowledgeGraph, version: str
         first = merged.node("deployment", node["first_seen"]) if node.get("first_seen") else None
         if first:
             merged.edge(nid, "introduced_in", first)
-    merged.deployments = history + [{
+    older = [{k: v for k, v in d.items() if k != "shapes"} for d in history[:-1]]
+    merged.deployments = older + history[-1:] + [{
         "version": version, "bundle": bundle, "detected_at": detected_at,
         "previous": base["version"] if base else None,
         "added": sorted(set(shapes) - set(old_shapes)), "removed": sorted(set(old_shapes) - set(shapes)),
