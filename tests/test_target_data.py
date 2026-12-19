@@ -51,6 +51,7 @@ def test_generated_logs_have_active_zombie_shadow_shape():
 
 
 def test_har_is_valid_and_covers_all_roles():
+    before = (bugs.state.version, bugs.state.mode, set(bugs.state.patched), bugs.state.deploys)
     har = gen_data.journeys()
     entries = har["log"]["entries"]
     assert len(entries) > 30
@@ -58,7 +59,8 @@ def test_har_is_valid_and_covers_all_roles():
     assert any(p.endswith("/refunds") for p in paths)
     assert all(e["response"]["status"] < 500 for e in entries)
     json.dumps(har)
-    assert bugs.state.mode == "vulnerable"  # the recorder restores the default build
+    # the recorder leaves the build as it found it
+    assert (bugs.state.version, bugs.state.mode, set(bugs.state.patched), bugs.state.deploys) == before
 
 
 def test_identity_routes_have_recent_traffic():
