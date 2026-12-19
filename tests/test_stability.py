@@ -729,3 +729,80 @@ def test_recording_journeys_does_not_touch_a_live_target_in_the_same_process(fre
         assert fresh_world.mail[-1]["subject"] == "live message"
     finally:
         bugs.state.version, bugs.state.mode, bugs.state.patched, bugs.state.deploys = saved
+
+
+# -- the target's login neither blocks other requests nor counts lockout on two clocks --------------
+@pytest.fixture
+def fixed_build(fresh_world):
+    from target import bugs
+
+    saved = (bugs.state.version, bugs.state.mode, set(bugs.state.patched), bugs.state.deploys)
+    bugs.deploy("v1.0.0", "fixed")
+    yield fresh_world
+    bugs.state.version, bugs.state.mode, bugs.state.patched, bugs.state.deploys = saved
+
+
+def _logins(passwords):
+    """Send the logins at once, on one event loop as uvicorn does. Returns their status codes."""
+    import asyncio
+
+    import httpx
+
+    from target.app import app
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            rs = await asyncio.gather(*(c.post("/api/v1/auth/login",
+                                               json={"email": "agent@acme.test", "password": pw})
+                                        for pw in passwords))
+        return [r.status_code for r in rs]
+
+    return asyncio.run(run())
+
+
+def test_login_hashes_the_password_off_the_event_loop(fixed_build, monkeypatch):
+    import asyncio
+
+    import target.app
+    from target.identity import check_password
+
+    on_loop = []
+
+    def spy(uid, password):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return check_password(uid, password)
+
+    monkeypatch.setattr(target.app, "check_password", spy)
+    assert _logins(["Test-Pass-1!"]) == [200] and on_loop == [False]
+
+
+def test_parallel_wrong_guesses_cannot_get_past_the_lockout_together(fixed_build, monkeypatch):
+    import time
+
+    import target.app
+    from target.identity import CONFIG
+
+    checked = []
+
+    def slow_wrong(uid, password):  # a slow hash, so every guess is in flight at the same time
+        checked.append(password)
+        time.sleep(0.05)
+        return False
+
+    monkeypatch.setattr(target.app, "check_password", slow_wrong)
+    codes = _logins([f"guess-{i}" for i in range(CONFIG.lockout_after * 3)])
+    assert len(checked) == CONFIG.lockout_after
+    assert codes.count(401) == CONFIG.lockout_after and codes.count(429) == CONFIG.lockout_after * 2
+
+
+def test_the_login_lockout_ends_on_the_identity_clock(fixed_build):
+    from target.identity import CONFIG
+
+    assert set(_logins(["wrong"] * CONFIG.lockout_after)) == {401}
+    assert _logins(["Test-Pass-1!"]) == [429]
+    fixed_build.clock_offset += CONFIG.lockout_window + 1  # identity time moves on, as in the other tests
+    assert _logins(["Test-Pass-1!"]) == [200]

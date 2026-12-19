@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from . import bugs, identity
 from .bugs import vulnerable
@@ -206,12 +207,14 @@ async def login(body: LoginIn, response: Response):
     user = next((u for u in world.users.values() if u.email == email), None)
     fails, since = world.failed_logins.get(email, (0, 0.0))
     if (not vulnerable("S18") and fails >= CONFIG.lockout_after
-            and time.time() - since < CONFIG.lockout_window):
+            and world.now() - since < CONFIG.lockout_window):
         fail(429, "account temporarily locked")
     if user is None:
         fail(401, "unknown user" if vulnerable("S18") else "invalid credentials")  # S18 enumeration
-    if not check_password(user.id, body.password):
-        world.failed_logins[email] = (fails + 1, time.time())
+    # Count the attempt before the slow hash, which runs in a thread so it does not stall every other
+    # request. Counted after it, parallel guesses would all pass the lockout check above together.
+    world.failed_logins[email] = (fails + 1, world.now())
+    if not await run_in_threadpool(check_password, user.id, body.password):
         fail(401, "wrong password" if vulnerable("S18") else "invalid credentials")
     world.failed_logins.pop(email, None)
     sess = new_session(user.id)  # always a fresh server-chosen id: a planted cookie is never adopted
