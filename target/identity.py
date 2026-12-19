@@ -53,6 +53,7 @@ class IdentityConfig:
 
 
 CONFIG_PATH = Path(__file__).with_name("identity.yaml")
+MAIL_KEEP = 500  # newest messages kept in the synthetic sink
 
 
 def load_config(path: Path = CONFIG_PATH) -> IdentityConfig:
@@ -101,6 +102,9 @@ def check_password(uid: str, password: str) -> bool:
 # -------------------------------------------------------------------------------- sessions
 def new_session(uid: str, auth_at: float | None = None) -> Session:
     now = world.now()
+    # Expired sessions are already refused; drop them so a long event does not keep every login forever.
+    for sid in [sid for sid, s in world.sessions.items() if s.expires < now]:
+        del world.sessions[sid]
     sess = Session(id="tok_" + secrets.token_hex(24), uid=uid, created=now,
                    expires=now + CONFIG.session_ttl, auth_at=auth_at or now,
                    csrf=secrets.token_urlsafe(24))
@@ -161,6 +165,7 @@ def deliver(to: str, kind: str, subject: str, token: str | None = None) -> None:
         raise ValueError("the synthetic mail sink only accepts .test addresses")
     world.mail.append({"id": f"M-{world.next('mail'):05d}", "to": to, "kind": kind,
                        "subject": subject, "token": token, "sent_at": round(world.now(), 3)})
+    del world.mail[:-MAIL_KEEP]  # every mailbox read scans the sink, so keep it bounded
 
 
 @router.get("/_mail/messages")

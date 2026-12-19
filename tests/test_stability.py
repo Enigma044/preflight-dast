@@ -553,3 +553,32 @@ def test_expired_approvals_are_dropped_when_the_queue_is_next_written(tmp_path):
     kept = json.loads((tmp_path / "approvals.json").read_text())
     assert used not in kept and denied not in kept and live in kept and len(kept) == 2
     q.consume(used)  # consuming a record that has already been dropped is not an error
+
+
+# -- the target's sessions and mailbox do not grow forever ------------------------------------------
+@pytest.fixture
+def fresh_world():
+    from target.store import world
+
+    world.reset()
+    yield world
+    world.reset()
+
+
+def test_expired_sessions_are_removed_when_the_next_one_is_created(fresh_world):
+    from target import identity
+
+    old = identity.new_session("u2")
+    fresh_world.clock_offset += identity.CONFIG.session_ttl + 1  # the first session has expired
+    live = identity.new_session("u3")
+    assert old.id not in fresh_world.sessions and live.id in fresh_world.sessions
+
+
+def test_the_mail_sink_keeps_only_the_newest_messages(fresh_world):
+    from target import identity
+
+    for i in range(identity.MAIL_KEEP + 50):
+        identity.deliver("agent@acme.test", "reset", f"message {i}")
+    assert len(fresh_world.mail) == identity.MAIL_KEEP
+    assert fresh_world.mail[-1]["subject"] == f"message {identity.MAIL_KEEP + 49}"
+    assert fresh_world.mail[0]["subject"] == "message 50"
