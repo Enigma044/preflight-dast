@@ -529,3 +529,27 @@ def test_phase_times_in_metrics_include_archived_events(tmp_path):
     (tmp_path / "state.json").write_text(json.dumps({"events": [{"ts": 25.0, "state": "DONE", "msg": ""}]}))
     m = collect(tmp_path, [], 25.0, "done")
     assert m["phases_s"] == {"MAPPING": 10.0, "CHECKING": 15.0}
+
+
+# -- approvals.json does not grow forever ---------------------------------------------------------
+def test_expired_approvals_are_dropped_when_the_queue_is_next_written(tmp_path):
+    import json
+
+    from preflight.safety.approval import ApprovalQueue
+
+    now = [1000.0]
+    q = ApprovalQueue(tmp_path / "approvals.json", ttl_s=100, wall_clock=lambda: now[0])
+    used = q.request("refund", "POST", "http://127.0.0.1:8000/a", "fp-a", "agent", "t")["id"]
+    q.approve(used, "alice")
+    assert q.claim(used, "fp-a")
+    denied = q.request("refund", "POST", "http://127.0.0.1:8000/b", "fp-b", "agent", "t")["id"]
+    q.deny(denied, "alice", "no")
+    now[0] += 50
+    live = q.request("refund", "POST", "http://127.0.0.1:8000/c", "fp-c", "agent", "t")["id"]
+    assert set(json.loads((tmp_path / "approvals.json").read_text())) == {used, denied, live}
+
+    now[0] += 60  # the first two are past their expiry (plus clock skew), the third is not
+    q.request("refund", "POST", "http://127.0.0.1:8000/d", "fp-d", "agent", "t")
+    kept = json.loads((tmp_path / "approvals.json").read_text())
+    assert used not in kept and denied not in kept and live in kept and len(kept) == 2
+    q.consume(used)  # consuming a record that has already been dropped is not an error

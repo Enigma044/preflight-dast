@@ -158,7 +158,8 @@ class ApprovalQueue:
     def consume(self, approval_id: str) -> None:
         with self._locked():
             items = self._load()
-            items[approval_id]["consumed"] = True
+            if approval_id in items:  # an expired record is already gone, which is as good as consumed
+                items[approval_id]["consumed"] = True
             self._save(items)
 
     # -- human-side (approve / deny): never called from agent code -------------------------
@@ -210,6 +211,11 @@ class ApprovalQueue:
             return {}
 
     def _save(self, items: dict) -> None:
+        # Drop records past their expiry: none can be approved or used again (a used approval is also on the
+        # audit chain, which the gateway reads), and keeping them made every write rewrite all of history.
+        now = self._clock()
+        items = {k: r for k, r in items.items()
+                 if now <= min(r.get("expires", math.inf), r["created"] + self.ttl_s) + _CLOCK_SKEW_S}
         replace_file(self.path, json.dumps(items, indent=1))
 
     def _locked(self):
