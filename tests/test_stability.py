@@ -806,3 +806,67 @@ def test_the_login_lockout_ends_on_the_identity_clock(fixed_build):
     assert _logins(["Test-Pass-1!"]) == [429]
     fixed_build.clock_offset += CONFIG.lockout_window + 1  # identity time moves on, as in the other tests
     assert _logins(["Test-Pass-1!"]) == [200]
+
+
+# -- malformed input gets a 4xx from the target, not a 500 ------------------------------------------
+@pytest.fixture(params=["vulnerable", "fixed"])
+def target_client(request, fresh_world):
+    from fastapi.testclient import TestClient
+
+    from target import bugs
+    from target.app import app
+
+    saved = (bugs.state.version, bugs.state.mode, set(bugs.state.patched), bugs.state.deploys)
+    bugs.deploy("v1.0.0", request.param)
+    with TestClient(app, raise_server_exceptions=False) as c:
+        yield c
+    bugs.state.version, bugs.state.mode, bugs.state.patched, bugs.state.deploys = saved
+
+
+@pytest.mark.parametrize("payload", [b"[]", b'"x"', b"1", b"null", b'{"booking_id": ["BK-1001"]}',
+                                     b'{"booking_id": {"a": 1}}',
+                                     b'{"booking_id": "BK-1001", "supplier_status": ["confirmed"]}'])
+def test_the_supplier_webhook_answers_400_to_a_payload_that_is_not_a_booking_update(target_client, payload):
+    import hashlib
+    import hmac
+
+    from target.store import SUPPLIER_SECRET
+
+    sig = hmac.new(SUPPLIER_SECRET, payload, hashlib.sha256).hexdigest()
+    r = target_client.post("/webhooks/supplier", content=payload, headers={"x-supplier-signature": sig})
+    assert r.status_code == 400 and "trace" not in r.text
+
+
+@pytest.mark.parametrize("path", ["/api/v1/auth/login", "/api/v1/auth/step-up",
+                                  "/api/v1/auth/password-reset/request",
+                                  "/api/v1/auth/password-reset/confirm",
+                                  "/api/v1/agency/profile/email/confirm"])
+def test_a_request_body_that_is_not_utf8_is_a_400_not_a_500(target_client, path):
+    # With a JSON content type FastAPI already answers 400; with none it fails decoding the body.
+    for body in (b"\xff\xfe", b'{"email": "\xff", "password": "x"}'):
+        r = target_client.post(path, content=body)
+        assert r.status_code == 400 and "trace" not in r.text
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/api/v1/auth/login", b'{"email": "a", "x": Infinity}'),
+    ("/api/v1/auth/password-reset/confirm", b'{"token": "x", "pax": NaN}'),
+    ("/api/v1/holds", b'{"offer_id": 1, "nights": 1, "pax": -Infinity}'),
+])
+def test_infinity_or_nan_in_an_invalid_body_is_a_422_not_a_500(target_client, path, body):
+    import json
+
+    from target.store import PASSWORD
+
+    tok = target_client.post("/api/v1/auth/login",
+                             json={"email": "agent@acme.test", "password": PASSWORD}).json()["token"]
+    r = target_client.post(path, content=body, headers={"content-type": "application/json",
+                                                        "authorization": "Bearer " + tok})
+    assert r.status_code == 422 and json.loads(r.text)["detail"]  # strict JSON: no bare Infinity or NaN
+
+
+def test_other_validation_errors_keep_fastapis_body(target_client):
+    r = target_client.post("/api/v1/auth/login", json={"email": "a"})
+    assert r.status_code == 422
+    assert r.json() == {"detail": [{"type": "missing", "loc": ["body", "password"], "msg": "Field required",
+                                    "input": {"email": "a"}}]}
