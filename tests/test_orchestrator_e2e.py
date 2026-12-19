@@ -110,7 +110,18 @@ def test_full_loop_deploy_to_auto_close(rig):
         assert [h["event"] for h in t["history"]] == ["opened", "resolved"]
     assert orch.false_positives == 0
 
-    states = [e["state"] for e in orch.rs.data["events"]]
+    # INV-08 keeps every violating request: the booking read (PII, margin) and the debug route
+    inv08 = next(t for t in tickets if t["invariant_id"] == "INV-08")
+    leaked = {e["path"].rsplit("/", 1)[0] for e in inv08["evidence"]["proof"]}
+    assert {"/api/v1/bookings", "/internal/debug"} <= leaked
+
+    # milestones for metrics.json, in order, for both deploys
+    m1, m2 = orch.rs.data["milestones"]["v1.0.0"], orch.rs.data["milestones"]["v1.1.0"]
+    assert m1["detected"] < m1["first_finding"] < m1["checks_done"] <= m1["cycle_done"]
+    assert m2["detected"] < m2["checks_done"] <= m2["cycle_done"] and "first_finding" not in m2
+    assert m1["cycle_done"] < m2["detected"]
+
+    states =[e["state"] for e in orch.rs.data["events"]]
     for s in ("DETECTING", "MAPPING", "PROPOSING", "AWAITING_CONFIRM", "PLANNING", "CHECKING",
               "REPORTING", "MONITORING", "RETESTING", "DONE"):
         assert s in states, s

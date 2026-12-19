@@ -1,7 +1,7 @@
 PY ?= python
 TARGET_PORT ?= 8000
 
-.PHONY: install test lint target data demo demo-live bench clean
+.PHONY: install test lint target data demo demo-live bench bench-perf clean
 
 install:
 	$(PY) -m pip install -r requirements.txt
@@ -31,5 +31,11 @@ demo-live:
 bench:
 	$(PY) -m bench.score
 
+# Speed: run the demo RUNS times, print median/min/max of every metric (out-perf/perf.json).
+# COMPARE=bench/baseline.json adds a before/after table.
+RUNS ?= 3
+bench-perf:
+	$(PY) -m bench.perf --runs $(RUNS) $(if $(COMPARE),--compare $(COMPARE),)
+
 clean:
-	rm -rf out .pytest_cache .ruff_cache
+	rm -rf out out-perf .pytest_cache .ruff_cache

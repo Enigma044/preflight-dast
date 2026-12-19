@@ -19,6 +19,26 @@ def test_seed_list_matches_target_switches():
     assert len({s["class"] for s in seeds}) >= 7
 
 
+@pytest.mark.skipif(not SEEDS.exists(), reason="seeds/ is defender-only and git-ignored")
+def test_every_seed_points_at_a_real_route_and_known_check_kinds():
+    """The scorer matches tickets to seeds by method + endpoint + kind, so a typo would hide a find."""
+    import re
+    import typing
+
+    from preflight.discovery.invariant_schema import InvariantKind
+
+    def shape(path):
+        return re.sub(r"\{[^}]+\}", "{}", path)
+
+    routes = {(m, shape(path)) for m, path, _ in gen_data.flat_routes()}  # includes the identity router
+    kinds = set(typing.get_args(InvariantKind))
+    for s in yaml.safe_load(SEEDS.read_text("utf-8"))["seeds"]:
+        assert {"id", "class", "title", "method", "endpoint", "kinds"} <= set(s), s["id"]
+        assert set(s["kinds"]) <= kinds, s["id"]
+        if s["endpoint"] != "*":
+            assert (s["method"], shape(s["endpoint"])) in routes, s["id"]
+
+
 def test_generated_logs_have_active_zombie_shadow_shape():
     import random
 

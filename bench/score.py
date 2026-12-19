@@ -7,6 +7,7 @@ Lives outside ``preflight/`` on purpose: the agent never sees the ground truth. 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -18,13 +19,6 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 SEEDS = ROOT / "seeds" / "seeds.yaml"
 
-# Which seeded issues each invariant's variation can surface (defender knowledge, by inspection).
-SEED_MAP: dict[str, list[str]] = {
-    "INV-01": ["S08"], "INV-02": ["S01"], "INV-03": ["S04"], "INV-05": ["S09"],
-    "INV-08": ["S15", "S17"],
-}
-OUT_OF_MVP = {"injection", "server_side", "auth_session", "api_hygiene"}  # named in the spec
-
 
 def _load(path: Path, default: Any) -> Any:
     try:
@@ -33,20 +27,56 @@ def _load(path: Path, default: Any) -> Any:
         return default
 
 
+def load_seeds(path: Path) -> list[dict[str, Any]] | None:
+    """The ground-truth list, or None when the private file is absent (a fresh clone)."""
+    if not path.exists():
+        return None
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if data is None:
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("seeds"), list):
+        raise ValueError(f"{path}: expected a top-level 'seeds:' list")
+    return data["seeds"]
+
+
+def _template_regex(endpoint: str) -> re.Pattern[str]:
+    if endpoint == "*":
+        return re.compile(r".*")
+    return re.compile("".join("[^/]+" if part.startswith("{") else re.escape(part)
+                              for part in re.split(r"(\{[^}]+\})", endpoint)))
+
+
+def seed_matches(seed: dict[str, Any], ticket: dict[str, Any]) -> bool:
+    """True when the ticket's evidence holds a violating request of a listed kind on the seed's
+    endpoint. A claim without a matching request in the evidence does not count."""
+    if ticket.get("kind") not in (seed.get("kinds") or []):
+        return False
+    pattern = _template_regex(str(seed.get("endpoint", "")))
+    for ex in ticket.get("evidence", {}).get("proof", []):
+        method_ok = seed.get("method") in ("*", ex.get("method"))
+        if method_ok and pattern.fullmatch(str(ex.get("path", "")).split("?")[0]):
+            return True
+    return False
+
+
+def _miss_reason(seed: dict[str, Any]) -> str:
+    kinds = seed.get("kinds") or []
+    if not kinds:
+        return "no check exists for this issue yet"
+    return f"a {' / '.join(kinds)} check exists, but no proven violation reached this endpoint"
+
+
 def score(out_dir: Path = ROOT / "out", seeds_path: Path = SEEDS) -> dict[str, Any]:
-    have_truth = seeds_path.exists()  # seeds/ is private and git-ignored: absent in a fresh clone
-    seeds = yaml.safe_load(seeds_path.read_text(encoding="utf-8"))["seeds"] if have_truth else []
+    seeds = load_seeds(seeds_path)
+    have_truth = seeds is not None  # seeds/ is private and git-ignored: absent in a fresh clone
+    seeds = seeds or []
     tickets = _load(out_dir / "tickets.json", [])
     state = _load(out_dir / "state.json", {})
-    found_ids = sorted({s for t in tickets for s in SEED_MAP.get(t["invariant_id"], [])})
-    unmatched = [t["id"] for t in tickets if not SEED_MAP.get(t["invariant_id"])]
-    misses = []
-    for s in seeds:
-        if s["id"] in found_ids:
-            continue
-        why = ("class out of MVP scope (named in the spec)" if s["class"] in OUT_OF_MVP
-               else "covered class, but none of the 8 spec variations exercises it")
-        misses.append({"id": s["id"], "class": s["class"], "title": s["title"], "reason": why})
+    matched = {t["id"]: sorted(s["id"] for s in seeds if seed_matches(s, t)) for t in tickets}
+    found_ids = sorted({sid for ids in matched.values() for sid in ids})
+    unmatched = [tid for tid, ids in matched.items() if not ids]
+    misses = [{"id": s["id"], "class": s["class"], "title": s["title"], "reason": _miss_reason(s)}
+              for s in seeds if s["id"] not in found_ids]
     by_class: dict[str, list[int]] = {}
     for s in seeds:
         c = by_class.setdefault(s["class"], [0, 0])
@@ -55,16 +85,17 @@ def score(out_dir: Path = ROOT / "out", seeds_path: Path = SEEDS) -> dict[str, A
     sb = state.get("scoreboard", {})
     result = {
         "ground_truth": have_truth, "total": len(seeds) if have_truth else None,
-        "found": len(found_ids), "found_ids": found_ids, "misses": misses,
+        "found": len(found_ids), "found_ids": found_ids, "misses": misses, "matched": matched,
         "by_class": {k: f"{v[0]}/{v[1]}" for k, v in by_class.items()},
         "findings": len(tickets), "unmatched_findings": unmatched,
-        "precision": (1 - len(unmatched) / len(tickets)) if tickets else None,
+        "precision": (1 - len(unmatched) / len(tickets)) if tickets and have_truth else None,
         "false_positives_clean_build": sb.get("false_positives_clean_build"),
         "deploy_to_first_proof_s": sb.get("deploy_to_first_proof_s"),
         "tickets_resolved": f"{sb.get('resolved', 0)}/{sb.get('findings', 0)}",
         "checks": {k: {"vulnerable_build": v["status"], "after_fix": v.get("after_fix")}
                    for k, v in state.get("checks", {}).items()},
         "safety": state.get("safety", {}), "llm": state.get("llm", {}),
+        "metrics": _load(out_dir / "metrics.json", None),
     }
     (out_dir / "score.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
     return result
@@ -78,24 +109,53 @@ def _commit() -> str:
         return "unknown"
 
 
+def _fmt(v: Any, unit: str = "") -> str:
+    return "n/a" if v is None else f"{v}{unit}"
+
+
+def _speed_section(m: dict[str, Any] | None) -> str:
+    if not m:
+        return "No `out/metrics.json` for this run, so no speed figures."
+    rows = [f"| Demo wall time | {_fmt(m.get('wall_s'), ' s')} |",
+            f"| Detect to first proof | {_fmt(m.get('detect_to_first_finding_s'), ' s')} |",
+            f"| Requests sent / held for approval | {_fmt(m.get('requests_sent'))} / "
+            f"{_fmt(m.get('requests_held'))} |",
+            f"| Peak memory of the agent process | {_fmt(m.get('max_rss_mb'), ' MB')} |"]
+    for d in m.get("deploys", []):
+        rows.append(f"| Deploy {d['version']}: detected / first proof / checks done | "
+                    f"{_fmt(d.get('detect_s'), ' s')} / {_fmt(d.get('first_finding_s'), ' s')} / "
+                    f"{_fmt(d.get('checks_done_s'), ' s')} |")
+    phases = ", ".join(f"{k} {v} s" for k, v in sorted(m.get("phases_s", {}).items(), key=lambda x: -x[1]))
+    return ("| Metric | Value |\n|---|---|\n" + "\n".join(rows) +
+            f"\n\nTime per orchestrator state: {phases}.\n\nDeploy times are measured from the moment the"
+            " deploy was made. Run `make bench-perf` for the median of several runs.")
+
+
 def write_report(r: dict[str, Any], path: Path = ROOT / "docs" / "BENCHMARKS.md") -> None:
+    if not r["ground_truth"]:
+        raise ValueError("cannot write the benchmark report without the ground-truth issue list")
     saf = r["safety"]
     rows = "\n".join(f"| {k} | {v['vulnerable_build']} | {v['after_fix']} |" for k, v in sorted(r["checks"].items()))
     cls = "\n".join(f"| {k} | {v} |" for k, v in sorted(r["by_class"].items()))
     miss = "\n".join(f"- **{m['id']}** ({m['class']}): {m['title']}: {m['reason']}" for m in r["misses"])
-    if not r["ground_truth"]:
-        raise ValueError("cannot write the benchmark report without the ground-truth issue list")
     prec = "n/a" if r["precision"] is None else f"{r['precision']:.0%}"
+    recall = f"{r['found'] / r['total']:.0%}" if r["total"] else "n/a"
+    clean = sorted(k for k, v in r["checks"].items() if v["vulnerable_build"] == "clean")
+    clean_note = (f"{', '.join(clean)} report *clean* on the vulnerable build. Either the target already "
+                  "enforces that rule, or the check's variation did not reach a planted issue; the misses "
+                  "below say which planted issues no check reached." if clean else
+                  "Every check found a violation on the vulnerable build.")
+    no_check = sum(1 for m in r["misses"] if m["reason"].startswith("no check"))
     text = f"""# Benchmarks
 
 Generated by `python -m bench.score` after `make demo`. Commit `{_commit()}`, {time.strftime('%Y-%m-%d')}.
 
-## Result (MVP: 8 property checks)
+## Result ({len(r['checks'])} property checks)
 
 | Metric | Value |
 |---|---|
-| Recall on the seeded target | **{r['found']} / {r['total']}** ({r['found'] / r['total']:.0%}) |
-| Precision (findings that match a seeded issue) | {prec} ({r['findings']} findings, {len(r['unmatched_findings'])} unmatched) |
+| Recall on the seeded target | **{r['found']} / {r['total']}** ({recall}) |
+| Precision (findings whose evidence matches a seeded issue) | {prec} ({r['findings']} findings, {len(r['unmatched_findings'])} unmatched) |
 | False positives on the fixed build (regression sweep) | {r['false_positives_clean_build']} |
 | Deploy to first proof | {r['deploy_to_first_proof_s']} s |
 | Tickets resolved by the retest after the fix | {r['tickets_resolved']} |
@@ -103,7 +163,12 @@ Generated by `python -m bench.score` after `make demo`. Commit `{_commit()}`, {t
 | Requests sent / held for approval | {saf.get('requests_sent')} / {saf.get('held_for_approval')} |
 | Audit chain valid | {saf.get('audit_chain_ok')} |
 
-Seeded issues found: {', '.join(r['found_ids'])}.
+Seeded issues found: {', '.join(r['found_ids']) or 'none'}. A seeded issue counts as found only when a
+ticket's evidence holds a violating request of a matching check kind on that issue's endpoint.
+
+## Speed
+
+{_speed_section(r.get('metrics'))}
 
 ## Per check
 
@@ -111,9 +176,7 @@ Seeded issues found: {', '.join(r['found_ids'])}.
 |---|---|---|
 {rows}
 
-INV-04, INV-06 and INV-07 report *clean* on the vulnerable build. That is correct, not a miss: the
-target already enforces those rules (the pay route always checks the amount, refunding a never-paid
-booking returns 409, and cancel is tenant-scoped), so they act as precision checks.
+{clean_note}
 
 ## Recall by class
 
@@ -123,10 +186,9 @@ booking returns 409, and cancel is tenant-scoped), so they act as precision chec
 
 ## Misses (listed honestly)
 
-{miss}
+{miss or 'None.'}
 
-The spec expected the 8 checks to cover about 11 of the 20 seeded issues; they cover {r['found']}.
-Injection, session/auth and server-side classes are deliberately out of MVP scope and are future work.
+{no_check} of the {len(r['misses'])} misses have no check yet; they are planned work.
 
 ## What this is not (read before quoting the numbers)
 

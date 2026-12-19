@@ -5,6 +5,7 @@ __pycache__/
 .ruff_cache/
 # runtime output: audit log, approvals, KILL flag
 out/
+out-perf/
 # defender-owned ground truth: must stay out of the agent's reach
 seeds/
 # generated synthetic logs/HAR (rebuilt by `make data`)

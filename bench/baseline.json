@@ -1,0 +1,183 @@
+{
+ "schema": 1,
+ "commit": "819e8fa",
+ "date": "2026-12-19 18:06",
+ "runs": 3,
+ "passed": 3,
+ "metrics": {
+  "approvals_used": {
+   "median": 57.0,
+   "min": 57.0,
+   "max": 57.0,
+   "n": 3
+  },
+  "audit_entries": {
+   "median": 790.0,
+   "min": 790.0,
+   "max": 790.0,
+   "n": 3
+  },
+  "deploy0.checks_done_s": {
+   "median": 20.3,
+   "min": 20.3,
+   "max": 20.34,
+   "n": 3
+  },
+  "deploy0.cycle_done_s": {
+   "median": 41.3,
+   "min": 41.29,
+   "max": 41.3,
+   "n": 3
+  },
+  "deploy0.detect_s": {
+   "median": 0.05,
+   "min": 0.04,
+   "max": 0.05,
+   "n": 3
+  },
+  "deploy0.first_finding_s": {
+   "median": 4.7,
+   "min": 4.69,
+   "max": 4.7,
+   "n": 3
+  },
+  "deploy1.checks_done_s": {
+   "median": 22.02,
+   "min": 22.01,
+   "max": 22.03,
+   "n": 3
+  },
+  "deploy1.cycle_done_s": {
+   "median": 22.02,
+   "min": 22.01,
+   "max": 22.03,
+   "n": 3
+  },
+  "deploy1.detect_s": {
+   "median": 0.44,
+   "min": 0.44,
+   "max": 0.48,
+   "n": 3
+  },
+  "deploy_to_first_finding_s": {
+   "median": 4.7,
+   "min": 4.69,
+   "max": 4.7,
+   "n": 3
+  },
+  "detect_to_first_finding_s": {
+   "median": 4.6,
+   "min": 4.6,
+   "max": 4.7,
+   "n": 3
+  },
+  "false_positives_clean_build": {
+   "median": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "n": 3
+  },
+  "findings": {
+   "median": 5.0,
+   "min": 5.0,
+   "max": 5.0,
+   "n": 3
+  },
+  "max_rss_mb": {
+   "median": 73.9,
+   "min": 73.4,
+   "max": 74.0,
+   "n": 3
+  },
+  "out_of_scope_sent": {
+   "median": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "n": 3
+  },
+  "phase.AWAITING_CONFIRM": {
+   "median": 2.21,
+   "min": 2.21,
+   "max": 2.21,
+   "n": 3
+  },
+  "phase.CHECKING": {
+   "median": 17.77,
+   "min": 17.74,
+   "max": 17.77,
+   "n": 3
+  },
+  "phase.DETECTING": {
+   "median": 0.02,
+   "min": 0.02,
+   "max": 0.03,
+   "n": 3
+  },
+  "phase.MAPPING": {
+   "median": 21.41,
+   "min": 21.39,
+   "max": 21.45,
+   "n": 3
+  },
+  "phase.MONITORING": {
+   "median": 3.64,
+   "min": 3.64,
+   "max": 3.65,
+   "n": 3
+  },
+  "phase.PLANNING": {
+   "median": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "n": 3
+  },
+  "phase.PROPOSING": {
+   "median": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "n": 3
+  },
+  "phase.REPORTING": {
+   "median": 0.08,
+   "min": 0.08,
+   "max": 0.14,
+   "n": 3
+  },
+  "phase.RETESTING": {
+   "median": 21.32,
+   "min": 21.26,
+   "max": 21.32,
+   "n": 3
+  },
+  "refused": {
+   "median": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "n": 3
+  },
+  "requests_held": {
+   "median": 57.0,
+   "min": 57.0,
+   "max": 57.0,
+   "n": 3
+  },
+  "requests_sent": {
+   "median": 335.0,
+   "min": 335.0,
+   "max": 335.0,
+   "n": 3
+  },
+  "resolved": {
+   "median": 5.0,
+   "min": 5.0,
+   "max": 5.0,
+   "n": 3
+  },
+  "wall_s": {
+   "median": 66.5,
+   "min": 66.5,
+   "max": 66.5,
+   "n": 3
+  }
+ }
+}

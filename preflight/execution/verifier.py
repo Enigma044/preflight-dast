@@ -76,7 +76,8 @@ def verify(ctx: CheckContext, plan: CheckPlan) -> Verdict:
     variation = first.proof[-1].evidence()
     finding = Finding(
         plan.invariant_id, plan.check, plan.method, plan.endpoint,
-        proof=[e.evidence() for e in first.proof[-1:]] + [e.evidence() for e in again.proof[-1:]],
+        # every violating request of both trials: a check can prove several exposures at once (INV-08)
+        proof=[e.evidence() for e in first.proof] + [e.evidence() for e in again.proof],
         control=[e.evidence() for e in first.control], reproduced=REPRODUCTIONS,
         impact=first.impact, curl=curl_repro(variation))
     return Verdict(plan.invariant_id, "finding", "violated twice; control passed", finding, 2)

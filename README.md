@@ -25,7 +25,13 @@ make test           # 170 tests incl. the egress / seed-isolation / no-auto-appr
 make demo           # the full loop, offline, ~1 minute; prints a scoreboard
 make demo-live      # same, keeps the control room up at http://127.0.0.1:8001 (Ctrl-C to stop)
 make demo-live MANUAL=1   # no scripted operator: you confirm and approve in the UI
+make bench          # recall/precision against the private ground truth (seeds/, git-ignored)
+make bench-perf     # run the demo 3 times; median/min/max of every metric (out-perf/perf.json)
+make bench-perf COMPARE=bench/baseline.json   # before/after table against the committed baseline
 ```
+
+Every run writes `out/metrics.json`: wall time, time per orchestrator state, deploy → detected /
+first proof / checks done for each deploy, requests sent and held, and peak memory.
 
 **What `make demo` does (about a minute):** starts the synthetic target and the control room,
 simulates a deploy of `v1.0.0` (vulnerable), detects it, maps 21 endpoints (labels the legacy v0 route
