@@ -707,3 +707,25 @@ def test_an_intact_graph_loads_with_no_note_and_no_bak(tmp_path):
     path, data = _stored_graph(tmp_path)
     g = KnowledgeGraph.load(path)
     assert g.to_dict() == data and g.notes == [] and not path.with_name("knowledge_graph.json.bak").exists()
+
+
+# -- generating the HAR leaves a live target in the same process alone ------------------------------
+def test_recording_journeys_does_not_touch_a_live_target_in_the_same_process(fresh_world):
+    from target import bugs, gen_data, identity
+
+    saved = (bugs.state.version, bugs.state.mode, set(bugs.state.patched), bugs.state.deploys)
+    try:
+        bugs.deploy("v1.1.0", "fixed", ["S03"])
+        live = identity.new_session("u2")
+        identity.deliver("agent@acme.test", "reset", "live message")
+        fresh_world.bookings["BK-1001"]["status"] = "cancelled"
+        before = (bugs.state.version, bugs.state.mode, set(bugs.state.patched), bugs.state.deploys)
+        digest = fresh_world.digest()
+
+        gen_data.journeys()
+
+        assert (bugs.state.version, bugs.state.mode, set(bugs.state.patched), bugs.state.deploys) == before
+        assert fresh_world.digest() == digest and live.id in fresh_world.sessions
+        assert fresh_world.mail[-1]["subject"] == "live message"
+    finally:
+        bugs.state.version, bugs.state.mode, bugs.state.patched, bugs.state.deploys = saved

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import random
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from fastapi.testclient import TestClient
 
 from . import bugs
 from .app import app
-from .store import DEPLOY_TOKEN, PASSWORD, VICTIMS, mailbox_key, persona_password, victim_email
+from .store import DEPLOY_TOKEN, PASSWORD, VICTIMS, mailbox_key, persona_password, victim_email, world
 
 OUT = Path(__file__).resolve().parent / "data"
 ANCHOR = datetime(2026, 11, 19, tzinfo=UTC)
@@ -141,7 +142,22 @@ class Recorder:
 
 
 def journeys() -> dict:
-    """HAR of normal use by each role in both tenants, recorded against the fixed build."""
+    """HAR of normal use by each role in both tenants, recorded against the fixed build.
+
+    Recording redeploys and resets the in-process target, so the target's state is put back
+    afterwards: a live target in the same process (a test, the demo) keeps its build and data.
+    ``World.reset`` rebinds every attribute, so a shallow copy of the world is a full snapshot."""
+    world_before = dict(world.__dict__)
+    deploy_before = replace(bugs.state, patched=set(bugs.state.patched))
+    try:
+        return _record_journeys()
+    finally:
+        world.__dict__.clear()
+        world.__dict__.update(world_before)
+        vars(bugs.state).update(vars(deploy_before))  # same object, so no holder sees a stale one
+
+
+def _record_journeys() -> dict:
     with TestClient(app) as client:
         client.post("/_deploy", headers={"x-deploy-token": DEPLOY_TOKEN},
                     json={"version": "har-baseline", "mode": "fixed", "reset": True})
@@ -219,9 +235,6 @@ def journeys() -> dict:
                         recorded={"token": "<redacted>", "new_password": "<redacted>"})
         assert done.status_code == 200
         entries = rec.entries
-        client.post("/_deploy", headers={"x-deploy-token": DEPLOY_TOKEN},
-                    json={"version": "v1.0.0", "mode": "vulnerable", "reset": True})
-    bugs.state.deploys = 0
     return {"log": {"version": "1.2", "creator": {"name": "synthetic-recorder", "version": "1"},
                     "entries": entries}}
 
