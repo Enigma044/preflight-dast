@@ -128,6 +128,9 @@ class Orchestrator:
         for lab in self.recon.labels:
             counts[lab.label] = counts.get(lab.label, 0) + 1
         self._to("MAPPING", f"mapped {len(self.recon.labels)} endpoints: {counts}")
+        if self.recon.skipped:
+            self._to("MAPPING", f"left out {len(self.recon.skipped)} malformed HAR entries, first: "
+                                f"{self.recon.skipped[0]}")
         self._update_knowledge(active=False)
         self.ctx = self._context()
 

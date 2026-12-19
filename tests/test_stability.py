@@ -998,3 +998,109 @@ def test_a_bad_config_stops_the_cli_with_one_clear_line(tmp_path):
     p = _write_config(tmp_path, {k: v for k, v in _demo_config().items() if k != "target"})
     r = _orchestrator_cli("--config", str(p))
     assert r.returncode == 2 and "Traceback" not in r.stderr and "target" in r.stderr
+
+
+# -- malformed recorded journeys are left out, never a crash ---------------------------------------
+def _login_entry():
+    import json
+
+    har = json.loads((ROOT / "target" / "data" / "journeys.har").read_text(encoding="utf-8"))
+    return next(e for e in har["log"]["entries"] if e["request"]["url"].endswith("/auth/login"))
+
+
+def _har(tmp_path, *entries):
+    import json
+
+    p = tmp_path / "j.har"
+    p.write_text(json.dumps({"log": {"entries": list(entries)}}), encoding="utf-8")
+    return p
+
+
+def _edit(entry, value, *path):
+    import copy
+
+    e = copy.deepcopy(entry)
+    d = e
+    for k in path[:-1]:
+        d = d[k]
+    if value is KeyError:
+        del d[path[-1]]
+    else:
+        d[path[-1]] = value
+    return e
+
+
+@pytest.mark.parametrize("text", ['{"token": "t", "user": null}', "[1, 2]", '{"token": "t", "user": "u2"}'])
+def test_a_login_answer_without_a_user_object_still_starts_the_session(tmp_path, text):
+    from preflight.recon.har_parser import load_steps
+
+    (step,) = load_steps(_har(tmp_path, _edit(_login_entry(), text, "response", "content", "text")))
+    assert step.session == "agent@acme.test" and step.role is None and step.tenant_id is None
+
+
+@pytest.mark.parametrize("bad", [
+    "junk",
+    _edit(_login_entry(), KeyError, "response"),
+    _edit(_login_entry(), 5, "request", "url"),
+    _edit(_login_entry(), "200", "response", "status"),
+    _edit(_login_entry(), [{"value": "x"}], "request", "headers"),
+    _edit(_login_entry(), [{"name": "a"}], "request", "queryString"),
+], ids=["not-an-object", "no-response", "url-number", "status-string", "header-no-name", "query-no-value"])
+def test_a_malformed_entry_is_left_out_with_a_reason_and_the_rest_is_kept(tmp_path, bad):
+    from preflight.recon.api_map import ApiMap
+    from preflight.recon.har_parser import add_to_map, load_steps
+
+    skipped = []
+    steps = load_steps(_har(tmp_path, bad, _login_entry()), skipped)
+    assert [(s.idx, s.session, s.role) for s in steps] == [(0, "agent@acme.test", "agent")]
+    assert len(skipped) == 1 and skipped[0].startswith("entry 0: ")
+    amap = ApiMap()
+    add_to_map(amap, steps)
+    amap.to_dict()  # a string status used to crash here, when the statuses were sorted
+
+
+def test_a_list_request_body_is_kept_as_a_list(tmp_path):
+    from preflight.recon.api_map import ApiMap
+    from preflight.recon.har_parser import add_to_map, load_steps
+
+    listed = _edit(_login_entry(), '[{"email": "a"}]', "request", "postData", "text")
+    steps = load_steps(_har(tmp_path, listed))
+    assert steps[0].body == [{"email": "a"}] and steps[0].session is None
+    add_to_map(ApiMap(), steps)
+
+
+def test_a_file_that_is_not_a_har_or_is_too_big_is_a_clear_error(tmp_path, monkeypatch):
+    from preflight.recon import har_parser
+    from preflight.recon.har_parser import HarError, load_steps
+
+    (tmp_path / "x.har").write_text('{"entries": []}', encoding="utf-8")
+    with pytest.raises(HarError, match="no log.entries"):
+        load_steps(tmp_path / "x.har")
+    (tmp_path / "y.har").write_text("{cut", encoding="utf-8")
+    with pytest.raises(HarError, match="cannot read"):
+        load_steps(tmp_path / "y.har")
+    p = _har(tmp_path, _login_entry())
+    monkeypatch.setattr(har_parser, "MAX_HAR_BYTES", p.stat().st_size - 1)
+    monkeypatch.setattr(type(p), "read_text", lambda *a, **k: pytest.fail("read a file over the limit"))
+    with pytest.raises(HarError, match="limit"):
+        load_steps(p)
+
+
+def test_the_run_reports_how_many_har_entries_were_left_out(tmp_path):
+    from types import SimpleNamespace
+
+    from preflight.orchestrator.pipeline import build_map
+
+    cfg = SimpleNamespace(har=_har(tmp_path, "junk", _login_entry()),
+                          logs_30d=ROOT / "target" / "data" / "access_30d.jsonl",
+                          logs_90d=ROOT / "target" / "data" / "access_90d.jsonl")
+    recon = build_map(cfg, _Client("<html></html>"))
+    assert len(recon.steps) == 1 and len(recon.skipped) == 1
+
+
+def test_an_unusable_har_stops_the_cli_before_any_request(tmp_path):
+    cfg = _demo_config()
+    (tmp_path / "bad.har").write_text('{"entries": []}', encoding="utf-8")
+    cfg["inputs"]["har"] = str(tmp_path / "bad.har")  # absolute, so root-relative resolution keeps it
+    r = _orchestrator_cli("--config", str(_write_config(tmp_path, cfg)))
+    assert r.returncode == 2 and "Traceback" not in r.stderr and "inputs.har" in r.stderr

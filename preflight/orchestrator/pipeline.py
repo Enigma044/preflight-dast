@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from preflight.execution.client import ApiClient
@@ -25,6 +25,7 @@ class Recon:
     labels: list[Label]
     openapi: dict[str, Any]
     steps: list[Step]
+    skipped: list[str] = field(default_factory=list)  # HAR entries left out, and why
 
 
 def build_map(cfg: Config, client: ApiClient) -> Recon:
@@ -33,8 +34,9 @@ def build_map(cfg: Config, client: ApiClient) -> Recon:
     page = client.call("GET", "/", label="recon: index")
     for src in _SCRIPT.findall(page.raw):
         add_js_to_map(amap, client.call("GET", src, label=f"recon: {src}").raw)
-    steps = load_steps(cfg.har)
+    skipped: list[str] = []
+    steps = load_steps(cfg.har, skipped)
     add_to_map(amap, steps)
     add_logs_to_map(amap, cfg.logs_90d)
     labels = classify(amap, read_logs(cfg.logs_30d), read_logs(cfg.logs_90d))
-    return Recon(amap, labels, emit_openapi(amap, labels, "Inferred API"), steps)
+    return Recon(amap, labels, emit_openapi(amap, labels, "Inferred API"), steps, skipped)

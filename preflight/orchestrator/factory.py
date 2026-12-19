@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 
 from preflight.llm import LLMClient, LLMError, RecordedLLM, load_llm_config
+from preflight.recon.har_parser import HarError, load_steps
 from preflight.safety.gateway import Gateway
 
-from .config import Config, load_config
+from .config import Config, ConfigError, load_config
 from .machine import Orchestrator
 
 
@@ -28,5 +29,9 @@ def make_llm(cfg: Config, gateway: Gateway) -> LLMClient:
 
 def build(config_path: Path | str) -> Orchestrator:
     cfg = load_config(config_path)
+    try:
+        load_steps(cfg.har)  # an unusable HAR stops the run here, before any request is sent
+    except HarError as exc:
+        raise ConfigError(f"inputs.har: {exc}") from None
     gateway = Gateway(out_dir=cfg.out_dir)
     return Orchestrator(cfg, gateway, make_llm(cfg, gateway))
