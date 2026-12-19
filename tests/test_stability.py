@@ -870,3 +870,65 @@ def test_other_validation_errors_keep_fastapis_body(target_client):
     assert r.status_code == 422
     assert r.json() == {"detail": [{"type": "missing", "loc": ["body", "password"], "msg": "Field required",
                                     "input": {"email": "a"}}]}
+
+
+# -- an expired login is renewed once, never used to turn a real 401 into a 200 ---------------------
+class _Sessions:
+    """A target whose logins hand out t1, t2, ... and which accepts only the tokens in ``live``."""
+
+    def __init__(self, refuse_all=False):
+        self.issued, self.live, self.calls, self.refuse_all = 0, set(), [], refuse_all
+
+    def call(self, method, path, *, token=None, label="", **kw):
+        if path.endswith("/auth/login"):
+            self.issued += 1
+            tok = f"t{self.issued}"
+            self.live.add(tok)
+            self.calls.append(("login", tok))
+            body = f'{{"token": "{tok}", "user": {{"id": "u2", "tenant_id": "T1", "role": "agent"}}}}'
+            return _ex(body, 200, label)
+        self.calls.append((path, token))
+        ok = token in self.live and not self.refuse_all
+        return _ex("{}", 200 if ok else 401, label)
+
+
+def _ctx(target):
+    return CheckContext(target, None, [Account("acme_agent", "acme", "agent", "agent@acme.test", "pw")],
+                        {"endpoints": []})
+
+
+def test_a_401_for_an_expired_cached_login_logs_in_again_and_retries_once():
+    target = _Sessions()
+    ctx = _ctx(target)
+    tok = ctx.login(ctx.accounts[0]).token
+    target.live.clear()  # the session expired on the target
+    assert ctx.call("GET", "/x", token=tok).status == 200
+    assert target.calls == [("login", "t1"), ("/x", "t1"), ("login", "t2"), ("/x", "t2")]
+
+
+def test_a_401_for_a_token_the_context_did_not_issue_is_the_answer():
+    target = _Sessions()
+    ctx = _ctx(target)
+    ctx.login(ctx.accounts[0])
+    assert ctx.call("GET", "/x", token="replayed-by-a-flow").status == 401
+    assert ctx.call("GET", "/x").status == 401  # no credentials at all
+    assert [c for c in target.calls if c[0] == "login"] == [("login", "t1")]
+
+
+def test_a_401_that_survives_a_fresh_login_is_returned_and_not_retried_again():
+    target = _Sessions(refuse_all=True)  # the endpoint refuses even valid tokens
+    ctx = _ctx(target)
+    tok = ctx.login(ctx.accounts[0]).token
+    assert ctx.call("GET", "/x", token=tok).status == 401
+    assert ctx.call("GET", "/x", token=ctx.login(ctx.accounts[0]).token).status == 401
+    assert target.calls == [("login", "t1"), ("/x", "t1"), ("login", "t2"), ("/x", "t2"), ("/x", "t2")]
+
+
+def test_a_stale_token_kept_by_a_check_is_retried_with_the_newer_one_without_another_login():
+    target = _Sessions()
+    ctx = _ctx(target)
+    stale = ctx.login(ctx.accounts[0]).token  # a check keeps the token in a variable
+    target.live.clear()
+    ctx.call("GET", "/a", token=stale)  # renews the login: t2
+    assert ctx.call("GET", "/b", token=stale).status == 200
+    assert target.calls[-1] == ("/b", "t2") and target.issued == 2

@@ -57,8 +57,12 @@ class CheckContext:
     amap: dict[str, Any]
     login_path: str = "/api/v1/auth/login"
     _logins: dict[str, Login] = field(default_factory=dict)
+    _issued: dict[str, str] = field(default_factory=dict)  # every token this context got -> account name
+    _valid_401: set[tuple[str, str, str]] = field(default_factory=set)  # (account, method, path)
 
-    def login(self, acct: Account) -> Login:
+    def login(self, acct: Account, *, fresh: bool = False) -> Login:
+        if fresh:
+            self._logins.pop(acct.name, None)
         if acct.name not in self._logins:
             ex = self.client.call("POST", self.login_path,
                                   json={"email": acct.email, "password": acct.password},
@@ -70,7 +74,30 @@ class CheckContext:
             if not isinstance(u, dict) or not all(k in u for k in ("id", "tenant_id", "role")):
                 raise Inconclusive(f"login as {acct.name} returned no user id, tenant and role")
             self._logins[acct.name] = Login(data["token"], u["id"], u["tenant_id"], u["role"])
+            self._issued[data["token"]] = acct.name
         return self._logins[acct.name]
+
+    def call(self, method: str, path: str, *, token: str | None = None, actor: str = "",
+             **kw: Any) -> Exchange:
+        """``client.call``, retried once when a token this context logged in with gets a 401.
+
+        Logins are cached for the whole cycle, but sessions expire (an hour on the target) and a
+        redeploy can drop them. So a 401 for one of our tokens means: log in once more (unless a newer
+        token for that account already exists) and retry once. A 401 for any other token, such as one
+        a flow replayed or none at all, is the answer, and so is a 401 to the fresh token: that pair
+        is then remembered, so an endpoint that refuses valid tokens costs one extra login, not one
+        per call."""
+        ex = self.client.call(method, path, token=token, actor=actor, **kw)
+        name = self._issued.get(token or "") if ex.status == 401 else None
+        if name is None or (name, method, path) in self._valid_401:
+            return ex
+        current = self._logins.get(name)
+        if current is None or current.token == token:  # the newest token was refused
+            current = self.login(next(a for a in self.accounts if a.name == name), fresh=True)
+        retry = self.client.call(method, path, token=current.token, actor=actor, **kw)
+        if retry.status == 401:
+            self._valid_401.add((name, method, path))
+        return retry
 
     def account(self, role: str, *, tenant: str | None = None, not_tenant_id: str | None = None,
                 tenant_id: str | None = None) -> Account:
@@ -99,8 +126,8 @@ class CheckContext:
         return out[:limit]
 
     def send(self, req: Request, label: str, token: str | None = None, actor: str = ""):
-        return self.client.call(req.method, req.path, token=token or req.token, json=req.body,
-                                label=label, actor=actor or req.session or "")
+        return self.call(req.method, req.path, token=token or req.token, json=req.body,
+                         label=label, actor=actor or req.session or "")
 
 
 def fill(template: str, **params: str) -> str:

@@ -61,8 +61,8 @@ def inv02_tenant_isolation(ctx: CheckContext, plan: CheckPlan, with_control: boo
     for cand in ctx.examples(plan.endpoint):
         path = fill(plan.endpoint, **{param: cand})
         for owner, tid in ((admin_a, tid_a), (admin_b, tid_b)):
-            ex = ctx.client.call(plan.method, path, token=ctx.login(owner).token,
-                                 label="locate resource", actor=owner.name)
+            ex = ctx.call(plan.method, path, token=ctx.login(owner).token,
+                          label="locate resource", actor=owner.name)
             if ex.ok and (ex.json() or {}).get("tenant_id") == tid:
                 if tid == tid_a and own is None:
                     own = cand
@@ -76,11 +76,11 @@ def inv02_tenant_isolation(ctx: CheckContext, plan: CheckPlan, with_control: boo
     token = ctx.login(attacker).token
     proof, control_ok = [], None
     if with_control:
-        ex = ctx.client.call(plan.method, fill(plan.endpoint, **{param: own}), token=token,
-                             label="normal: tenant A reads its own resource", actor=attacker.name)
+        ex = ctx.call(plan.method, fill(plan.endpoint, **{param: own}), token=token,
+                      label="normal: tenant A reads its own resource", actor=attacker.name)
         control_ok, proof = ex.ok and (ex.json() or {}).get("tenant_id") == tid_a, [ex]
-    ex = ctx.client.call(plan.method, fill(plan.endpoint, **{param: foreign}), token=token,
-                         label="variation: tenant A reads a tenant B resource", actor=attacker.name)
+    ex = ctx.call(plan.method, fill(plan.endpoint, **{param: foreign}), token=token,
+                  label="variation: tenant A reads a tenant B resource", actor=attacker.name)
     leaked = ex.ok and (ex.json() or {}).get("tenant_id") == tid_b
     return _res(plan, leaked, control_ok, [ex], control=proof, cross_tenant=True)
 
@@ -98,11 +98,11 @@ def inv03_role_boundary(ctx: CheckContext, plan: CheckPlan, with_control: bool) 
     path = fill(plan.endpoint, **({str(tparam): ctx.login(admin).tenant_id} if tparam else {}))
     proof, control_ok = [], None
     if with_control:
-        ex = ctx.client.call(plan.method, path, token=ctx.login(admin).token,
-                             label="normal: admin performs the admin action", actor=admin.name)
+        ex = ctx.call(plan.method, path, token=ctx.login(admin).token,
+                      label="normal: admin performs the admin action", actor=admin.name)
         control_ok, proof = ex.ok, [ex]
-    ex = ctx.client.call(plan.method, path, token=ctx.login(low).token,
-                         label=f"variation: same request as {low.role}", actor=low.name)
+    ex = ctx.call(plan.method, path, token=ctx.login(low).token,
+                  label=f"variation: same request as {low.role}", actor=low.name)
     return _res(plan, ex.ok, control_ok, [ex], control=proof, privilege=True)
 
 
@@ -204,8 +204,8 @@ def inv08_no_sensitive_exposure(ctx: CheckContext, plan: CheckPlan, with_control
         """First example resource this account can read at ``template``."""
         param = first_param(template)
         for cand in ctx.examples(template):
-            ex = ctx.client.call("GET", fill(template, **{param: cand}),
-                                 token=ctx.login(who).token, label="locate resource", actor=who.name)
+            ex = ctx.call("GET", fill(template, **{param: cand}),
+                          token=ctx.login(who).token, label="locate resource", actor=who.name)
             if ex.ok:
                 return ex, cand
         return None, ""
@@ -224,7 +224,7 @@ def inv08_no_sensitive_exposure(ctx: CheckContext, plan: CheckPlan, with_control
             found += keys
     for template in related:  # variation 2: internal/debug routes requested with no credentials
         if "{" not in template:
-            ex = ctx.client.call("GET", template, label=f"variation: {template} without credentials")
+            ex = ctx.call("GET", template, label=f"variation: {template} without credentials")
             if ex.ok and (keys := list(sensitive_keys(ex.json(), cfg))):
                 hits.append(ex)
                 found += keys

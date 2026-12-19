@@ -173,3 +173,16 @@ def _ex(label="v"):
 def test_verifier_needs_two_violations_and_a_passing_control(monkeypatch, results, status):
     monkeypatch.setitem(verifier.REGISTRY, "refund_bound", _fake(results))
     assert verify(None, _plan()).status == status
+
+
+@pytest.mark.parametrize("inv", sorted(VULNERABLE))
+def test_a_check_still_works_after_the_cached_logins_expire(harness, inv):
+    from target.identity import CONFIG
+    from target.store import world
+
+    base, ctx, plans, gw = harness
+    deploy(base, "vulnerable")
+    verify(ctx, plans[inv])  # logs every account in and caches the tokens
+    world.clock_offset += CONFIG.session_ttl + 1  # every cached session is now expired on the target
+    v = verify(ctx, plans[inv])
+    assert v.status == VULNERABLE[inv], (inv, v.status, v.reason)
