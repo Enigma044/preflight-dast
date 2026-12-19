@@ -1145,3 +1145,29 @@ def test_python_m_target_serves_the_app_on_loopback_only(monkeypatch):
 
     assert getattr(importlib.import_module(module), attr) is app
     assert seen == {"host": "127.0.0.1", "port": 8000}
+
+
+# -- installs are reproducible ----------------------------------------------------------------------
+def test_every_requirement_is_pinned_to_one_version():
+    import re
+
+    lines = [x.strip() for x in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()]
+    reqs = [x for x in lines if x and not x.startswith("#")]
+    pinned = re.compile(r"[a-z0-9][a-z0-9._-]*==[0-9][0-9A-Za-z.+-]*")
+    assert reqs and [x for x in reqs if not pinned.fullmatch(x)] == []
+
+
+def test_the_test_client_imports_without_a_warning():
+    import subprocess
+    import sys
+
+    r = subprocess.run([sys.executable, "-W", "error", "-c", "import fastapi.testclient"],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-500:]
+
+
+def test_ci_runs_on_the_oldest_and_newest_python_we_support():
+    import yaml
+
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8-sig"))
+    assert {"3.12", "3.14"} <= set(ci["jobs"]["test"]["strategy"]["matrix"]["python-version"])
