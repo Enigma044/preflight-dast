@@ -25,6 +25,7 @@ from typing import Any
 
 import yaml
 
+from .audit import AuditLog
 from .files import locked, read_file, replace_file
 
 _AGENT_LIKE = re.compile(r"^(agent|bot|preflight|system|auto|llm|orchestrator)", re.IGNORECASE)
@@ -120,12 +121,17 @@ class ReservedActions:
 
 
 class ApprovalQueue:
-    """File-backed queue so a human in another process can decide."""
+    """File-backed queue so a human in another process can decide.
 
-    def __init__(self, path: Path | str, ttl_s: int = 900, wall_clock=time.time):
+    Each decision goes onto the audit chain (``audit.jsonl`` next to the queue, unless ``audit`` is given)
+    the moment it is made, before it takes effect: a decision that cannot be recorded is not made."""
+
+    def __init__(self, path: Path | str, ttl_s: int = 900, wall_clock=time.time,
+                 audit: AuditLog | None = None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.ttl_s, self._clock = ttl_s, wall_clock
+        self._audit = audit
 
     @staticmethod
     def fingerprint(method: str, url: str, params: Any, body: bytes,
@@ -199,6 +205,10 @@ class ApprovalQueue:
             if rec is None or rec["status"] != "pending" or not self._live(rec):
                 raise KeyError(f"no live pending approval {approval_id}")
             rec.update(status=status, decided_by=approver, decided=self._clock(), reason=reason)
+            (self._audit or AuditLog(self.path.parent / "audit.jsonl")).append(
+                "human_decision", action="approve" if status == "approved" else "deny",
+                approval_id=approval_id, by=approver, rule=rec["rule"], method=rec["method"], url=rec["url"],
+                reason=reason)
             self._save(items)
             return dict(rec)
 

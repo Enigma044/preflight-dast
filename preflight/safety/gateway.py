@@ -337,7 +337,7 @@ class Gateway:
         torn = AuditLog.set_aside_torn_tail(out / "audit.jsonl")  # a crash mid-write, nothing else
         chain = AuditLog.verify(out / "audit.jsonl")
         if not chain.ok:
-            self.killswitch.engage(f"audit log tampered: {chain.error}", by="gateway")
+            self.killswitch.engage(f"audit log tampered: {chain.error}", by="gateway", record=False)
             raise PolicyError(f"audit log failed verification ({chain.error}). Keep {out} as evidence and "
                               "start the next run with an empty out_dir")
         self.audit = AuditLog(out / "audit.jsonl", wall_clock)
@@ -347,10 +347,10 @@ class Gateway:
         try:
             llm_limits = self._load_policies(Path(scope_path), Path(limits_path), Path(reserved_path))
         except PolicyError as exc:
-            self.killswitch.engage(f"policy refused: {exc}", by="gateway")
+            self.killswitch.engage(f"policy refused: {exc}", by="gateway", record=False)
             self.audit.append("policy_refused", detail=str(exc))
             raise
-        self.approvals = ApprovalQueue(out / "approvals.json", self.reserved.ttl_s, wall_clock)
+        self.approvals = ApprovalQueue(out / "approvals.json", self.reserved.ttl_s, wall_clock, self.audit)
         # Read from the audit chain, so putting back an old approvals.json does not revive a used approval.
         self._spent = {e["data"].get("approval_id") for e in AuditLog.iter_entries(self.audit.path)
                        if e["event"] == "approval_used"}
@@ -471,7 +471,7 @@ class Gateway:
             raise exc
 
     def _trip(self, reason: str, ctx: dict) -> None:
-        self.killswitch.engage(reason, by="gateway")
+        self.killswitch.engage(reason, by="gateway", record=False)
         self.audit.append("killswitch", reason=reason)
         self._guard_kill(ctx)
 
