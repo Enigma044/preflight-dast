@@ -239,6 +239,12 @@ class Scope:
             raise PolicyError(f"scope.yaml has unknown settings: {sorted(map(str, unknown))}")
         if bad := [k for k, v in raw.items() if not isinstance(v, list)]:
             raise PolicyError(f"scope.yaml: these settings must be lists: {sorted(bad)}")
+        # An empty list would quietly allow nothing (or, for a typo'd file, fall back to a default), so a
+        # scope that names no host or port, or empties another list, is a broken file, not a policy.
+        empty = {k for k in ("allowed_hosts", "allowed_ports") if not raw.get(k)}
+        empty |= {k for k, v in raw.items() if k != "llm_hosts" and v == []}
+        if empty:
+            raise PolicyError(f"scope.yaml: these settings must not be empty or missing: {sorted(empty)}")
         try:
             return cls(
                 frozenset(str(h).lower() for h in raw.get("allowed_hosts", [])),
@@ -368,9 +374,14 @@ class Gateway:
         """Read, hash and validate every policy file. Returns the LLM channel's limits."""
         self._integrity = PolicyIntegrity(
             {"scope": scope, "limits": limits, "reserved_actions": reserved, **DECISION_FILES})
+        for name in ("scope", "limits", "reserved_actions"):  # an empty or comment-only file is not a policy
+            if not self._integrity.raw(name):
+                raise PolicyError(f"{name}.yaml is empty")
         self.scope = Scope.from_raw(self._integrity.raw("scope"))
         raw = self._integrity.raw("limits")
         self.limits = Limits.from_raw(raw)
+        if "llm" in raw and not isinstance(raw["llm"], dict):
+            raise PolicyError("limits.yaml: llm must be a mapping")
         try:
             self.reserved = ReservedActions.from_raw(self._integrity.raw("reserved_actions"))
         except (AttributeError, KeyError, TypeError, ValueError, re.error) as exc:
@@ -378,7 +389,7 @@ class Gateway:
         if not 0 < self.reserved.ttl_s <= ceiling.LIMITS_MAX["approval_ttl_s"]:
             raise PolicyError("reserved_actions.yaml: approval_ttl_seconds must be above 0 and at most "
                               f"{ceiling.LIMITS_MAX['approval_ttl_s']}")
-        return Limits.from_raw(raw.get("llm") or raw)
+        return Limits.from_raw(raw["llm"], "limits.yaml: llm") if raw.get("llm") else self.limits
 
     def close(self) -> None:
         self._client.close()

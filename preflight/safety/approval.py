@@ -59,6 +59,25 @@ class ReservedRule:
     path_re: re.Pattern[str]
 
 
+_RESERVED_KEYS = frozenset({"approval_ttl_seconds", "state_changing_requires_approval", "reserved"})
+_RULE_KEYS = frozenset({"name", "methods", "path_regex"})
+_METHODS = frozenset({"GET", "HEAD", "OPTIONS", *STATE_CHANGING})
+
+
+def _rule(r: Any) -> ReservedRule:
+    if not isinstance(r, dict) or set(r) - _RULE_KEYS:
+        raise ValueError(f"a reserved rule may only have {sorted(_RULE_KEYS)}: {r!r}"[:200])
+    name, pattern, methods = r.get("name"), r.get("path_regex"), r.get("methods", sorted(STATE_CHANGING))
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("every reserved rule needs a name")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError(f"rule {name}: path_regex must be a non-empty string")
+    if (not isinstance(methods, list) or not methods
+            or not all(isinstance(m, str) and m.upper() in _METHODS for m in methods)):
+        raise ValueError(f"rule {name}: methods must be a non-empty list of HTTP methods")
+    return ReservedRule(name, frozenset(m.upper() for m in methods), re.compile(pattern, re.IGNORECASE))
+
+
 class ReservedActions:
     """Reserved-action policy loaded from YAML."""
 
@@ -72,19 +91,22 @@ class ReservedActions:
 
     @classmethod
     def from_raw(cls, raw: dict[str, Any]) -> ReservedActions:
-        rules = [
-            ReservedRule(
-                r["name"],
-                frozenset(m.upper() for m in r.get("methods", STATE_CHANGING)),
-                re.compile(r["path_regex"], re.IGNORECASE),
-            )
-            for r in raw.get("reserved", [])
-        ]
-        return cls(
-            rules,
-            int(raw.get("approval_ttl_seconds", 900)),
-            bool(raw.get("state_changing_requires_approval", False)),
-        )
+        """Build the policy, or raise ValueError. Anything that could make it hold less than it says
+        (no rules, a method list that is a string, a misspelt key) is refused, never guessed at."""
+        if not isinstance(raw, dict):
+            raise ValueError("must be a mapping")
+        if unknown := set(raw) - _RESERVED_KEYS:
+            raise ValueError(f"unknown settings: {sorted(map(str, unknown))}")
+        hold_all = raw.get("state_changing_requires_approval", False)
+        ttl = raw.get("approval_ttl_seconds", 900)
+        if not isinstance(hold_all, bool):
+            raise ValueError("state_changing_requires_approval must be true or false")
+        if not isinstance(ttl, int) or isinstance(ttl, bool):
+            raise ValueError("approval_ttl_seconds must be a whole number of seconds")
+        reserved = raw.get("reserved")
+        if not isinstance(reserved, list) or not (reserved or hold_all):
+            raise ValueError("reserved must be a non-empty list of rules")
+        return cls([_rule(r) for r in reserved], ttl, hold_all)
 
     def match(self, method: str, path: str) -> str | None:
         """Return the reserved-action name that applies, or None."""

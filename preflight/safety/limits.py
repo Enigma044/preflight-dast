@@ -61,7 +61,8 @@ class Limits:
         return cls.from_raw(yaml_map(Path(path).read_text(encoding="utf-8"), "limits.yaml"))
 
     @classmethod
-    def from_raw(cls, raw: dict[str, Any]) -> Limits:
+    def from_raw(cls, raw: dict[str, Any], where: str = "limits.yaml") -> Limits:
+        _check_keys(raw, where)
         try:
             rl, h, rq = raw.get("rate_limit", {}), raw.get("health", {}), raw.get("request", {})
             return cls(
@@ -77,6 +78,30 @@ class Limits:
             )
         except (AttributeError, OverflowError, TypeError, ValueError) as exc:
             raise PolicyError(f"limits.yaml is invalid: {exc}") from exc
+
+
+# Every setting limits.yaml knows. A misspelt one would otherwise be ignored and its default used.
+_KEYS = {
+    "rate_limit": {"requests_per_second", "burst", "max_wait_seconds"},
+    "health": {"window", "min_samples", "p90_latency_ms", "error_rate", "backoff_initial_seconds",
+               "backoff_max_seconds", "backoff_multiplier", "recover_after_healthy"},
+    "request": {"timeout_seconds", "max_body_bytes", "max_response_bytes", "max_concurrency", "max_url_bytes",
+                "max_header_bytes"},
+}
+
+
+def _check_keys(raw: Any, where: str) -> None:
+    if not isinstance(raw, dict):
+        raise PolicyError(f"{where} must be a mapping")
+    allowed = set(_KEYS) | ({"llm"} if where == "limits.yaml" else set())
+    if unknown := set(raw) - allowed:
+        raise PolicyError(f"{where} has unknown settings: {sorted(map(str, unknown))}")
+    for section, keys in _KEYS.items():
+        value = raw.get(section, {})
+        if not isinstance(value, dict):
+            raise PolicyError(f"{where}: {section} must be a mapping")
+        if unknown := set(value) - keys:
+            raise PolicyError(f"{where}: {section} has unknown settings: {sorted(map(str, unknown))}")
 
 
 class PolicyIntegrity:
