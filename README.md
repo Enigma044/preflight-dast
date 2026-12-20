@@ -123,27 +123,26 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE
-    IDLE --> DETECTING: poll /_version + bundle hash
-    DETECTING --> MAPPING: deploy detected
-    MAPPING --> PROPOSING: API map + inventory ready
-    PROPOSING --> AWAITING_CONFIRM: proposals validated
+    IDLE --> DETECTING: new version, bundle API calls, CI webhook or new route in traffic
+    DETECTING --> MAPPING: deploy event stored (out/events.json)
+    MAPPING --> PROPOSING: API map + diff against the last accepted inventory
+    PROPOSING --> AWAITING_CONFIRM: only new or changed proposals need a person
+    PROPOSING --> PLANNING: nothing new to decide
     AWAITING_CONFIRM --> PLANNING: human confirmed
-    AWAITING_CONFIRM --> DONE: no confirmation in time
-    PLANNING --> CHECKING: one plan per invariant
-    CHECKING --> CHECKING: next invariant (waits on approvals)
+    AWAITING_CONFIRM --> STOPPED: first deploy not confirmed in time
+    PLANNING --> CHECKING: changed endpoints first (money, PII, privilege, hints, 5xx)
     CHECKING --> REPORTING: proven finding
     REPORTING --> CHECKING
-    CHECKING --> MONITORING: all checks run
-    MONITORING --> DETECTING: new deploy
-    DETECTING --> MAPPING: re-map, diff
-    MAPPING --> RETESTING: retest open tickets
-    RETESTING --> DONE: tickets Resolved / Reopened
-    IDLE --> PAUSED_SAFETY: kill switch / policy tamper
-    DETECTING --> PAUSED_SAFETY
+    CHECKING --> RETESTING: retest open tickets, then regression sweep
+    RETESTING --> MONITORING: tickets Resolved / Reopened
+    MONITORING --> DETECTING: next change
+    MONITORING --> STOPPED: Ctrl-C, SIGTERM or stop()
+    DETECTING --> PAUSED_SAFETY: kill switch
     CHECKING --> PAUSED_SAFETY
     RETESTING --> PAUSED_SAFETY
-    PAUSED_SAFETY --> [*]: human releases, restarts
-    DONE --> [*]
+    PAUSED_SAFETY --> DETECTING: a named person releases it; the cut-off deploy is redone
+    PAUSED_SAFETY --> STOPPED: integrity stop (tamper, policy refused)
+    STOPPED --> [*]: restart with the same out/ resumes
 ```
 
 ### What counts as a finding

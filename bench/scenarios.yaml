@@ -1,0 +1,10 @@
+# Public ground truth for the event scenarios planted in target code (target/bugs.py SCENARIO_BUG_IDS).
+# Same schema as the private seeds/seeds.yaml. These count for precision and are reported on their own;
+# recall stays measured on the private seeds only.
+seeds:
+  - id: S29
+    class: access_control
+    title: Cross-tenant read of booking documents on the endpoint released in v1.2.0
+    method: GET
+    endpoint: /api/v1/bookings/{bid}/documents
+    kinds: [tenant_isolation_read]

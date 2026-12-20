@@ -24,7 +24,7 @@ from preflight.safety.audit import AuditLog
 from tests.test_orchestrator_e2e import rig  # noqa: F401 - the same live rig as the end-to-end test
 
 RUNS = int(os.environ.get("SOAK_RUNS", "10"))  # two cycles each
-FINDINGS = ["INV-01", "INV-02", "INV-03", "INV-05", "INV-08"]
+FINDINGS = ["INV-01", "INV-02", "INV-02@GET /api/v1/invoices/{invoice_id}", "INV-03", "INV-05", "INV-08"]
 
 
 def _rss_mb() -> float:
@@ -91,24 +91,30 @@ def test_twenty_deploy_cycles_stay_bounded(rig):  # noqa: F811
                      "gw_p95_ms": round(_p95(samples), 2)})
         cycle["n"] += 1
 
-    deploy("v1", "vulnerable", True)
-    for run in range(RUNS):
-        vuln, fixed = f"v{2 * run + 1}", f"v{2 * run + 2}"
-        if run:
-            deploy(vuln, "vulnerable", False)  # no reset: the target keeps what earlier cycles left
+    # One run processes every deploy: v1 vulnerable, v2 fixed, v3 vulnerable again (no reset: the target
+    # keeps what earlier cycles left), ... The driver deploys the next build each time a cycle ends.
+    versions = [(f"v{n}", "vulnerable" if n % 2 else "fixed") for n in range(1, 2 * RUNS + 1)]
 
-        def fix(vuln=vuln, fixed=fixed):
-            while orch.state != "MONITORING":
+    def driver():
+        for k, (version, mode) in enumerate(versions):
+            while not (orch.cycles > k and orch.state == "MONITORING"):
                 time.sleep(0.05)
-            end_cycle("deploy (vulnerable)", vuln)
-            deploy(fixed, "fixed", False)
+            end_cycle(f"deploy ({mode})", version)
+            if k + 1 < len(versions):
+                deploy(versions[k + 1][0], versions[k + 1][1], False)
+        orch.stop("soak: every deploy processed")
 
-        threading.Thread(target=fix, daemon=True).start()
-        assert orch.run() == "done", (run, orch.state)
-        end_cycle("retest (fixed)", fixed)
-        tickets = orch.tickets.all()
-        assert sorted({t["invariant_id"] for t in tickets}) == FINDINGS, run
-        assert all(t["status"] == "Resolved" for t in tickets) and orch.false_positives == 0, run
+    deploy("v1", "vulnerable", True)
+    threading.Thread(target=driver, daemon=True).start()
+    assert orch.run() == "stopped", orch.state
+    tickets = orch.tickets.all()
+    assert sorted({t["invariant_id"] for t in tickets}) == FINDINGS
+    assert all(t["status"] == "Resolved" for t in tickets)  # the last deploy is a fixed build
+    for version, mode in versions[1:]:
+        found = sorted(orch.sweeps[version])
+        # a fixed build sweeps clean; each vulnerable build after the first brings every bug back
+        assert found == ([] if mode == "fixed" else FINDINGS), (version, found)
+    assert all(len([h for h in t["history"] if h["event"] == "reopened"]) == RUNS - 1 for t in tickets)
 
     print("\ncycle | kind                | version | RSS MB | requests | gateway p50 ms | p95 ms")
     for r in rows:

@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from preflight.discovery.rulebook import Rulebook
+from preflight.orchestrator.hooks import router as deploy_hooks
 from preflight.safety.approval import ApprovalQueue
 from preflight.safety.killswitch import KillSwitch
 
@@ -24,6 +25,7 @@ from . import decisions
 
 STATIC = Path(__file__).parent / "static"
 app = FastAPI(title="Preflight control room", docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(deploy_hooks)  # POST /api/hooks/deploy (signed CI/CD deploy events)
 
 
 def out_dir() -> Path:
@@ -65,7 +67,7 @@ def state() -> dict[str, Any]:
         "run": _json("state.json", {}), "score": _json("score.json", {}),
         "pending_approvals": queue.pending(), "awaiting_confirmation": book.awaiting_confirmation(),
         "low_confidence": book.low_confidence_queue(), "audit_tail": _audit_tail(),
-        "tickets": _json("tickets.json", []),
+        "tickets": _json("tickets.json", []), "plan": _json("plan.json", {}),
     }
 
 

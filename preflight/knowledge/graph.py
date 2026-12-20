@@ -206,17 +206,27 @@ def _params(g: KnowledgeGraph, nid: str) -> tuple:
 
 
 def shape_hash(g: KnowledgeGraph, nid: str) -> str:
-    """What a deploy can change about an endpoint: its parameters, methods and login requirement."""
+    """What a deploy can change about an endpoint: its parameters and methods. The login requirement is
+    compared on its own (``_auth_changed``), because how it was learned can differ between deploys."""
     n = g.nodes[nid]
-    raw = json.dumps([_params(g, nid), sorted(n.get("allowed_methods") or ()), n.get("needs_auth")])
+    raw = json.dumps([_params(g, nid), sorted(n.get("allowed_methods") or ())])
     return hashlib.sha256(raw.encode()).hexdigest()[:12]
 
 
+def _auth_changed(old: list | None, new: list | None) -> bool:
+    """A login requirement changed only when both deploys learned it the same way: the HAR says "needs a
+    login" whenever the client sent a token, a probe says what the server enforces, so the two can
+    disagree on an endpoint that did not change."""
+    return bool(old and new and None not in (old[0], new[0]) and old[1] == new[1] and old[0] != new[0])
+
+
 def merge(previous: KnowledgeGraph | None, current: KnowledgeGraph, version: str, bundle: str = "",
-          detected_at: str = "", active: bool = True) -> KnowledgeGraph:
-    """Fold ``current`` (built for ``version``) into ``previous``. Returns the merged graph."""
+          detected_at: str = "", active: bool = True, trigger: str = "") -> KnowledgeGraph:
+    """Fold ``current`` (built for ``version``) into ``previous``. Returns the merged graph. With a
+    ``trigger`` (a change seen without a new version, such as a new route in the access log) the merge is
+    a new entry diffed against the last accepted inventory, not a redo of the last entry."""
     prev = previous or KnowledgeGraph()
-    same_version = bool(prev.deployments) and prev.deployments[-1]["version"] == version
+    same_version = bool(prev.deployments) and prev.deployments[-1]["version"] == version and not trigger
     history = prev.deployments[:-1] if same_version else list(prev.deployments)
     base = history[-1] if history else None
     merged = KnowledgeGraph(nodes={k: dict(v) for k, v in current.nodes.items()},
@@ -241,22 +251,34 @@ def merge(previous: KnowledgeGraph | None, current: KnowledgeGraph, version: str
 
     shapes = {nid: shape_hash(merged, nid) for nid in sorted(now)}
     old_shapes = base.get("shapes", {}) if base else {}
-    for d in history:
-        merged.node("deployment", d["version"], bundle=d.get("bundle", ""),
-                    detected_at=d.get("detected_at", ""), previous=d.get("previous"))
-    merged.node("deployment", version, bundle=bundle, detected_at=detected_at,
-                previous=base["version"] if base else None)
+    auths = {nid: [merged.nodes[nid].get("needs_auth"), merged.nodes[nid].get("auth_basis")]
+             for nid in sorted(now)}
+    old_auths = base.get("auths", {}) if base else {}
+    seen = {d["version"] for d in history}
+    # an older version deployed again: a real deploy, but not a new version
+    rollback = version in seen and not (history and history[-1]["version"] == version)
+    for d in history:  # one node per version: a rollback does not overwrite where the version came from
+        if ("deployment:" + d["version"]) not in merged.nodes:
+            merged.node("deployment", d["version"], bundle=d.get("bundle", ""),
+                        detected_at=d.get("detected_at", ""), previous=d.get("previous"))
+    if not rollback and ("deployment:" + version) not in merged.nodes:
+        merged.node("deployment", version, bundle=bundle, detected_at=detected_at,
+                    previous=base["version"] if base else None)
     for nid, node in merged.of_kind("endpoint").items():
         first = merged.node("deployment", node["first_seen"]) if node.get("first_seen") else None
         if first:
             merged.edge(nid, "introduced_in", first)
-    older = [{k: v for k, v in d.items() if k != "shapes"} for d in history[:-1]]
+    older = [{k: v for k, v in d.items() if k not in ("shapes", "auths")} for d in history[:-1]]
     merged.deployments = older + history[-1:] + [{
         "version": version, "bundle": bundle, "detected_at": detected_at,
         "previous": base["version"] if base else None,
         "added": sorted(set(shapes) - set(old_shapes)), "removed": sorted(set(old_shapes) - set(shapes)),
-        "changed": sorted(k for k in set(shapes) & set(old_shapes) if shapes[k] != old_shapes[k]),
-        "active_discovery": active, "notes": list(dict.fromkeys(current.notes)), "shapes": shapes}]
+        "changed": sorted(k for k in set(shapes) & set(old_shapes)
+                          if shapes[k] != old_shapes[k] or _auth_changed(old_auths.get(k), auths[k])),
+        "rollback": rollback,
+        "trigger": trigger or (prev.deployments[-1].get("trigger", "") if same_version else ""),
+        "active_discovery": active, "notes": list(dict.fromkeys(current.notes)),
+        "shapes": shapes, "auths": auths}]
     return merged
 
 

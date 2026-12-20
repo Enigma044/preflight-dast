@@ -54,6 +54,7 @@
     <h2 style="margin-top:12px">Needs a human</h2><div id="human"></div></section>
   <section class="wide"><h2>Invariants and checks</h2><div id="checks" class="scroll"></div></section>
   <section class="wide"><h2>Findings and tickets</h2><div id="tickets"></div></section>
+  <section class="wide"><h2>Why each check was selected or skipped</h2><div id="plan" class="scroll"></div></section>
   <section><h2>Endpoint inventory</h2><div id="inventory" class="scroll"></div></section>
   <section><h2>Audit log (last entries)</h2><div id="audit" class="scroll"></div></section>
 </main>
@@ -61,6 +62,7 @@
 const $ = (id) => document.getElementById(id);
 const openTickets = new Set();   // ticket ids the viewer has expanded; survives the 1s refresh
 let lastTicketSig = "";          // only redraw the ticket list when its data changed
+let lastPlanSig = "";            // the same for the plan explanation
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 function td(row, v, cls) { const c = el("td", cls, v === null || v === undefined ? "" : String(v)); row.appendChild(c); return c; }
 function table(head, rows) { const t = el("table"); const h = el("tr"); head.forEach(x => h.appendChild(el("th", "", x))); t.appendChild(h); rows.forEach(r => t.appendChild(r)); return t; }
@@ -85,7 +87,7 @@ function render(d) {
 
   const tiles = [
     ["found / seeded", score.total ? score.found + " / " + score.total : (sb.findings ?? 0) + " found"],
-    ["false positives (clean build)", sb.false_positives_clean_build ?? "pending"],
+    ["regression sweep findings (this deploy)", (sb.sweep_findings || {})[run.version]?.length ?? "pending"],
     ["deploy to first proof", sb.deploy_to_first_proof_s != null ? sb.deploy_to_first_proof_s + " s" : "n/a"],
     ["out-of-scope requests sent", safety.out_of_scope_sent ?? 0],
     ["requests sent", safety.requests_sent ?? 0], ["held for approval", safety.held_for_approval ?? 0],
@@ -99,7 +101,8 @@ function render(d) {
   const s = $("safety"); s.replaceChildren(
     el("div", safety.audit_chain_ok === false ? "bad" : "ok", "audit chain: " + (safety.audit_chain_ok === false ? "BROKEN" : "valid") + " (" + (safety.audit_entries ?? 0) + " entries)"),
     el("div", safety.kill_switch ? "bad" : "mute", "kill switch: " + (safety.kill_switch ? "ENGAGED" : "clear")),
-    el("div", "mute", "refused: " + (safety.refused ?? 0) + " | approvals used: " + (safety.approvals_used ?? 0)));
+    el("div", "mute", "refused: " + (safety.refused ?? 0) + " | approvals used: " + (safety.approvals_used ?? 0)),
+    el("div", (run.flagged_hosts || []).length ? "bad" : "mute", "new hosts flagged, not in scope, not tested: " + ((run.flagged_hosts || []).join(", ") || "none")));
 
   const h = $("human"); const items = [];
   if ((d.awaiting_confirmation || []).length) {
@@ -123,6 +126,17 @@ function render(d) {
     td(r, i.confidence !== undefined ? i.confidence + (i.low_confidence ? " (human)" : "") : "");
     td(r, c.status ? c.status + " - " + c.reason : (i.status || ""), statusCls[c.status] || "");
     td(r, c.after_fix || "", statusCls[c.after_fix] || ""); td(r, c.seconds ?? ""); return r; })));
+
+  const plan = d.plan || {}, planSig = JSON.stringify(plan);
+  if (planSig !== lastPlanSig) { lastPlanSig = planSig;
+    const rows = [];
+    Object.entries(plan.endpoints || {}).forEach(([ep, r]) => {
+      r.selected.forEach(x => { const tr = el("tr"); td(tr, ep); td(tr, x.id); td(tr, "selected", "ok"); td(tr, x.why); rows.push(tr); });
+      r.skipped.forEach(x => { const tr = el("tr"); td(tr, ep); td(tr, x.invariant); td(tr, "skipped", "mute"); td(tr, x.why); rows.push(tr); });
+    });
+    const sm = plan.summary;
+    $("plan").replaceChildren(el("div", "mute", sm ? plan.version + ": " + sm.selected + " selected, " + sm.skipped + " skipped on " + sm.endpoints + " endpoints" : "no plan yet"), table(["endpoint", "check", "", "why"], rows));
+  }
 
   const sig = JSON.stringify(d.tickets || []);
   if (sig !== lastTicketSig) { lastTicketSig = sig;

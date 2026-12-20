@@ -33,10 +33,11 @@ class Config:
     approval_wait_s: float = 300.0
     confirm_wait_s: float = 300.0
     poll_s: float = 1.0
-    monitor_timeout_s: float = 300.0
+    monitor_timeout_s: float = 0.0  # stop when no deploy comes for this long; 0 = keep watching
     post_fix_sweep: bool = True
     routes: Path | None = None  # optional router dump the deploy publishes
     service_inventory: Path | None = None  # optional synthetic DNS / certificate / service fixture
+    error_log: Path | None = None  # optional application error log (JSON lines: ts, method, path, status)
 
 
 class _Strict(BaseModel):
@@ -53,6 +54,7 @@ class _Inputs(_Strict):
     logs_90d: str
     routes: str | None = None
     service_inventory: str | None = None
+    error_log: str | None = None
 
 
 class _Account(_Strict):  # no email or password here: they come from the vault
@@ -71,7 +73,7 @@ class _File(_Strict):
     approval_wait_seconds: float = Field(300, gt=0)
     confirm_wait_seconds: float = Field(300, gt=0)
     poll_seconds: float = Field(1, gt=0)
-    monitor_timeout_seconds: float = Field(300, gt=0)
+    monitor_timeout_seconds: float = Field(0, ge=0)  # 0: watch until stopped
     post_fix_sweep: bool = True
 
 
@@ -112,4 +114,5 @@ def load_config(path: Path | str) -> Config:
         post_fix_sweep=f.post_fix_sweep,
         routes=rel(f.inputs.routes) if f.inputs.routes else None,
         service_inventory=rel(f.inputs.service_inventory) if f.inputs.service_inventory else None,
+        error_log=rel(f.inputs.error_log) if f.inputs.error_log else None,
     )

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from preflight.execution.client import ApiClient, Inconclusive
 from preflight.recon.js_parser import bundle_hash
+
+from .signals import api_calls
 
 _SCRIPT = re.compile(r'<script[^>]+src="([^"]+)"')
 
@@ -15,6 +17,7 @@ _SCRIPT = re.compile(r'<script[^>]+src="([^"]+)"')
 class Snapshot:
     version: str
     bundle: str  # hash of the concatenated front-end bundles
+    calls: frozenset[str] = field(default=frozenset(), compare=False)  # API calls the bundle makes
 
     def changed_from(self, other: Snapshot | None) -> bool:
         return other is None or (self.version, self.bundle) != (other.version, other.bundle)
@@ -29,4 +32,4 @@ def poll(client: ApiClient) -> Snapshot:
     js = ""
     for src in _SCRIPT.findall(page.raw):
         js += client.call("GET", src, label=f"watch: {src}").raw
-    return Snapshot(str(ver.json()["version"]), bundle_hash(js))
+    return Snapshot(str(ver.json()["version"]), bundle_hash(js), api_calls(js))
