@@ -119,7 +119,9 @@ def _trie_regex(values: list[str]) -> re.Pattern[str]:
         body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
         return f"(?:{body})?" if "" in node else body  # greedy: the longer value wins
 
-    return re.compile(f"(?=({emit(trie)}))")  # a lookahead, so overlapping occurrences are all found
+    compiled = re.compile(f"(?=({emit(trie)}))")  # a lookahead, so overlapping occurrences are all found
+    re.purge()  # re caches every compiled pattern, which would keep each replaced trie alive
+    return compiled
 
 
 def _matchers() -> tuple[re.Pattern[str] | None, list[str]]:
