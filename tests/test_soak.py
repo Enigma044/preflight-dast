@@ -24,7 +24,7 @@ from preflight.safety.audit import AuditLog
 from tests.test_orchestrator_e2e import rig  # noqa: F401 - the same live rig as the end-to-end test
 
 RUNS = int(os.environ.get("SOAK_RUNS", "10"))  # two cycles each
-FINDINGS = ["INV-01", "INV-02", "INV-03", "INV-05", "INV-08"]
+FINDINGS = ["INV-01", "INV-02", "INV-02@GET /api/v1/invoices/{invoice_id}", "INV-03", "INV-05", "INV-08"]
 
 
 def _rss_mb() -> float:

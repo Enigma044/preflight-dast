@@ -25,6 +25,9 @@ from tests.conftest import SAFETY, free_port
 ROOT = Path(__file__).resolve().parent.parent
 
 
+INV02_INVOICES = "INV-02@GET /api/v1/invoices/{invoice_id}"
+
+
 @pytest.fixture
 def rig(tmp_path):
     port = free_port()
@@ -103,7 +106,9 @@ def test_full_loop_deploy_to_auto_close(rig):
     assert orch.run() == "done"
 
     tickets = orch.tickets.all()
-    assert sorted(t["invariant_id"] for t in tickets) == ["INV-01", "INV-02", "INV-03", "INV-05", "INV-08"]
+    # INV-02 also runs on the invoice read because a knowledge.yaml rule matches it (S02)
+    assert sorted(t["invariant_id"] for t in tickets) == ["INV-01", "INV-02", INV02_INVOICES, "INV-03",
+                                                          "INV-05", "INV-08"]
     assert all(t["status"] == "Resolved" for t in tickets)
     for t in tickets:
         assert t["owner"]["team"] and t["curl"] and t["suggested_fix"] and t["impact"]
@@ -133,8 +138,12 @@ def test_full_loop_deploy_to_auto_close(rig):
     assert "hand-authored fixture" in orch.rs.data["llm"]["source"]
     actions = [json.loads(x) for x in orch.gw.audit.path.read_text().splitlines()
                if '"agent_action"' in x]
-    assert {a["data"]["action"] for a in actions} == {"propose_invariants", "plan_checks"}
-    assert all(a["data"]["prompt_version"] for a in actions)  # explainability: version logged
+    assert {a["data"]["action"] for a in actions} == {"propose_invariants", "propose_from_rules",
+                                                      "plan_checks"}
+    llm_actions = [a for a in actions if a["data"]["action"] != "propose_from_rules"]
+    assert all(a["data"]["prompt_version"] for a in llm_actions)  # explainability: version logged
+    rules = next(a for a in actions if a["data"]["action"] == "propose_from_rules")
+    assert INV02_INVOICES in rules["data"]["accepted"]  # the rule-based instances are on the chain too
 
     # the knowledge graph was built for both deploys and persisted
     graph = json.loads((orch.cfg.out_dir / "knowledge_graph.json").read_text())

@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from preflight.llm import LLMClient, LLMError
 
-from .invariant_schema import CATALOGUE, InvariantCandidate, param_problems
+from .invariant_schema import CATALOGUE, InvariantCandidate, base_id, instance_id, param_problems
 from .prompts import INVARIANTS_PROMPT_VERSION, INVARIANTS_SYSTEM
 
 DEFAULT_LOW_CONFIDENCE = 0.6
@@ -40,11 +40,13 @@ def validate_candidate(raw: Any, known: set[tuple[str, str]]) -> InvariantCandid
         cand = InvariantCandidate.model_validate(raw)
     except ValidationError as exc:
         raise ValueError(f"schema: {exc.errors()[0]['msg']}") from exc
-    cat = CATALOGUE.get(cand.id)
+    cat = CATALOGUE.get(base_id(cand.id))
     if cat is None:
         raise ValueError(f"{cand.id} is not in the invariant catalogue")
     if cat[0] != cand.kind:
         raise ValueError(f"{cand.id} must have kind {cat[0]}, got {cand.kind}")
+    if "@" in cand.id and cand.id != instance_id(base_id(cand.id), cand.method, cand.endpoint):
+        raise ValueError(f"{cand.id} does not name its own method and endpoint")
     if problems := param_problems(cand.kind, cand.params):
         raise ValueError(problems[0])
     if (cand.method, cand.endpoint) not in known:

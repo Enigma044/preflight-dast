@@ -7,6 +7,7 @@ validate is rejected and never executed.
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -42,12 +43,31 @@ ALLOWED_PARAMS: dict[str, set[str]] = {
 
 HTTP_METHOD = r"^(GET|POST|PUT|PATCH|DELETE)$"
 ParamValue = str | list[str]
+# "INV-02" is the catalogued invariant on the endpoint it was first proposed for. The same invariant on
+# another endpoint is the instance "INV-02@GET /api/v1/invoices/{invoice_id}".
+INSTANCE_ID = r"^INV-\d{2}(@(GET|POST|PUT|PATCH|DELETE) /[^\s]*)?$"
+
+
+def base_id(instance: str) -> str:
+    """The catalogue id of an instance: "INV-02@GET /x" -> "INV-02"."""
+    return instance.split("@", 1)[0]
+
+
+def instance_id(inv: str, method: str, endpoint: str) -> str:
+    return f"{inv}@{method} {endpoint}"
+
+
+def slug(instance: str) -> str:
+    """A file-name-safe form of an instance id: "INV-02@GET /a/{b}" -> "INV-02.get-a-b"."""
+    inv, _, where = instance.partition("@")
+    rest = re.sub(r"[^a-z0-9_]+", "-", where.lower()).strip("-")
+    return f"{inv}.{rest}" if rest else inv
 
 
 class InvariantCandidate(BaseModel):
     """A business invariant the LLM thinks applies to an endpoint of the inferred map."""
 
-    id: str = Field(pattern=r"^INV-\d{2}$")
+    id: str = Field(pattern=INSTANCE_ID)
     kind: InvariantKind
     statement: str = Field(min_length=8, max_length=300)
     method: str = Field(pattern=HTTP_METHOD)
@@ -60,7 +80,7 @@ class InvariantCandidate(BaseModel):
 class CheckPlan(BaseModel):
     """One plan per confirmed invariant. No invariant, no plan."""
 
-    invariant_id: str = Field(pattern=r"^INV-\d{2}$")
+    invariant_id: str = Field(pattern=INSTANCE_ID)
     check: InvariantKind
     method: str = Field(pattern=HTTP_METHOD)
     endpoint: str = Field(pattern=r"^/[^\s]*$")

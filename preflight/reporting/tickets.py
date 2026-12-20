@@ -9,7 +9,7 @@ from typing import Any
 
 import yaml
 
-from preflight.discovery.invariant_schema import CheckPlan
+from preflight.discovery.invariant_schema import CheckPlan, slug
 from preflight.safety.files import read_file, replace_file
 from preflight.triage.triage import Triaged
 
@@ -54,7 +54,7 @@ class TicketStore:
         f = tri.finding
         fixes = yaml.safe_load(FIXES.read_text(encoding="utf-8"))
         ticket = {
-            "id": f"FIND-{f.invariant_id}", "invariant_id": f.invariant_id, "kind": f.kind,
+            "id": f"FIND-{slug(f.invariant_id)}", "invariant_id": f.invariant_id, "kind": f.kind,
             "dedupe_key": tri.dedupe_key, "status": "Open", "severity": tri.severity,
             "severity_reasons": tri.severity_reasons, "owner": tri.owner,
             "title": f"{f.invariant_id}: {f.method} {f.endpoint} violates '{f.kind}'",

@@ -12,14 +12,17 @@ import json
 import time
 from typing import Any
 
-from preflight.discovery.invariant_schema import CheckPlan
+from preflight.discovery.invariant_schema import CheckPlan, base_id
 from preflight.discovery.invariants import propose_invariants
 from preflight.discovery.rulebook import Rulebook
+from preflight.discovery.rules import propose_from_graph
 from preflight.execution.client import ApiClient
 from preflight.execution.flow import Flow
 from preflight.execution.oracle import CheckContext
 from preflight.execution.verifier import verify
+from preflight.knowledge.graph import KnowledgeGraph
 from preflight.llm import LLMClient, load_llm_config
+from preflight.planning.explain import explain
 from preflight.planning.planner import plan_checks
 from preflight.recon.har_parser import load_steps
 from preflight.reporting.retest import retest_ticket
@@ -47,6 +50,9 @@ class Orchestrator:
         self.safety = SafetyCounters(gateway)
         self.plans: dict[str, CheckPlan] = {}
         self.recon: Recon | None = None
+        self.graph: KnowledgeGraph | None = None
+        self.rule_skips: list[dict[str, str]] = []  # rule matches not turned into checks, and why
+        self.unplanned: list[str] = []
         self.ctx: CheckContext | None = None
         self.snapshot: watcher.Snapshot | None = None
         self.t_detect = time.time()
@@ -136,13 +142,23 @@ class Orchestrator:
 
         self._to("PROPOSING", f"asking {self.llm.name} which catalogued invariants apply where")
         threshold = load_llm_config()["escalate_below_confidence"]
-        proposal = propose_invariants(self.llm, self.recon.amap.to_dict(), threshold)
+        amap = self.recon.amap.to_dict()
+        proposal = propose_invariants(self.llm, amap, threshold)
         prov = self.llm.provenance("propose_invariants") if hasattr(self.llm, "provenance") else {}
-        self.rulebook.propose(proposal, prov)
         self.gw.audit.append("agent_action", action="propose_invariants", llm=self.llm.name,
                              prompt_version=proposal.prompt_version, provenance=prov,
                              accepted=[c.id for c in proposal.accepted],
                              rejected=len(proposal.rejected), low_confidence=proposal.low_confidence_ids)
+        rules = propose_from_graph(self.graph, amap, proposal.accepted) if self.graph else None
+        if rules is not None:
+            proposal.accepted.extend(rules.accepted)
+            self.rule_skips = rules.skipped
+            self.gw.audit.append("agent_action", action="propose_from_rules",
+                                 accepted=[c.id for c in rules.accepted], skipped=len(rules.skipped))
+            self._to("PROPOSING", f"knowledge.yaml rules add {len(rules.accepted)} checks on other "
+                                  f"endpoints; {len(rules.skipped)} rule matches left out (reasons in "
+                                  "out/plan.json)")
+        self.rulebook.propose(proposal, prov)
         self.rs.set(llm={"client": self.llm.name, **prov},
                     invariants=[{**v["invariant"], "status": v["status"],
                                  "low_confidence": v["low_confidence"]}
@@ -156,6 +172,8 @@ class Orchestrator:
         self.gw.audit.append("agent_action", action="plan_checks", llm=self.llm.name,
                              prompt_version=planned.prompt_version, plans=sorted(self.plans),
                              rejected=len(planned.rejected), unplanned=planned.unplanned)
+        self.unplanned = planned.unplanned
+        self._write_plan()
         self._run_checks()
         self._mark("checks_done")
         self._active_discovery()
@@ -163,7 +181,7 @@ class Orchestrator:
 
     def _update_knowledge(self, active: bool) -> None:
         assert self.recon is not None and self.snapshot is not None
-        confirmed = [(c.id, c.method, c.endpoint) for c in self.rulebook.confirmed()]
+        confirmed = [(base_id(c.id), c.method, c.endpoint) for c in self.rulebook.confirmed()]
         graph = self.knowledge.update(self.recon, self.snapshot.version, self.snapshot.bundle, confirmed,
                                       active)
         last = graph.deployments[-1]
@@ -171,11 +189,20 @@ class Orchestrator:
                              active=active, nodes=len(graph.nodes), edges=len(graph.edges),
                              added=len(last["added"]), removed=len(last["removed"]),
                              changed=len(last["changed"]))
+        self.graph = graph
         self.rs.set(knowledge=graph.summary())
         self._to("MAPPING", f"knowledge graph {'with role crawl and introspection ' if active else ''}"
                             f"for {last['version']}: {len(graph.nodes)} nodes, {len(graph.edges)} edges; "
                             f"{len(last['added'])} added, {len(last['removed'])} removed, "
                             f"{len(last['changed'])} changed since the last deploy")
+
+    def _write_plan(self) -> None:
+        """out/plan.json: every check selected or skipped on every endpoint, and why."""
+        assert self.recon is not None and self.snapshot is not None
+        report = explain(self.snapshot.version, self.recon.amap.to_dict(), self.graph,
+                         self.rulebook.data()["items"], self.plans, self.unplanned, self.rule_skips)
+        (self.cfg.out_dir / "plan.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
+        self.rs.set(plan=report["summary"])
 
     def _active_discovery(self) -> None:
         """Read-only role crawl and route introspection, after the checks so proofs are not delayed."""

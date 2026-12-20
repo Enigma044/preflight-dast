@@ -2,6 +2,9 @@
 
 A plan is accepted only if it references a confirmed invariant, uses that invariant's kind, method
 and endpoint, sets only allowed params, and is the only plan for that invariant. No invariant, no plan.
+
+An instance (``INV-02@GET /x``) already fixes everything a plan holds, so its plan is built here without
+the LLM; only catalogue ids (``INV-02``) are sent to it.
 """
 
 from __future__ import annotations
@@ -28,12 +31,20 @@ class PlanResult:
 def plan_checks(llm: LLMClient, confirmed: list[InvariantCandidate]) -> PlanResult:
     out = PlanResult(llm=llm.name)
     by_id = {c.id: c for c in confirmed}
+    planned: set[str] = set()
+    for c in confirmed:
+        if "@" in c.id:
+            out.plans.append(CheckPlan(invariant_id=c.id, check=c.kind, method=c.method, endpoint=c.endpoint,
+                                       params=c.params, rationale=(c.evidence or [c.statement])[0][:300]))
+            planned.add(c.id)
+    catalogue = [c for c in confirmed if "@" not in c.id]
+    if not catalogue:
+        return out
     reply = llm.complete_json("plan_checks", PLAN_SYSTEM,
-                              {"invariants": [c.model_dump() for c in confirmed]})
+                              {"invariants": [c.model_dump() for c in catalogue]})
     items = reply.get("plans") if isinstance(reply, dict) else None
     if not isinstance(items, list):
         raise LLMError("reply has no 'plans' list")
-    planned: set[str] = set()
     for raw in items:
         try:
             plan = CheckPlan.model_validate(raw)
