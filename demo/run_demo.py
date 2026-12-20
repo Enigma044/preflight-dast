@@ -31,7 +31,7 @@ from bench.metrics import clean_build_findings, collect  # noqa: E402
 from bench.score import score, write_report  # noqa: E402
 from preflight.discovery.rulebook import Rulebook  # noqa: E402
 from preflight.orchestrator.factory import build  # noqa: E402
-from preflight.safety.approval import ApprovalQueue  # noqa: E402
+from preflight.safety.approval import ApprovalQueue, PlanApprovals  # noqa: E402
 from preflight.safety.errors import GatewayError  # noqa: E402
 from preflight.ui import decisions  # noqa: E402  (records each invariant decision on the audit chain)
 from target import gen_data  # noqa: E402
@@ -72,8 +72,10 @@ def wait_up(url: str, seconds: float = 20) -> None:
 
 def operator(out: Path, stop: threading.Event, counts: dict, pace: float = 0.0) -> None:
     """Stand-in for the human: confirms what each deploy proposes (earlier decisions carry over, so
-    after the first deploy only new or changed ones), approves reserved actions."""
+    after the first deploy only new or changed ones), approves each check plan's reserved requests once
+    (a plan approval), and any reserved request outside a plan approval one by one."""
     book, queue = Rulebook(out / "rulebook.json"), ApprovalQueue(out / "approvals.json")
+    plans = PlanApprovals(out / "plan_approvals.json")
     while not stop.is_set():
         if book.awaiting_confirmation():
             time.sleep(max(2.0, pace * 5))  # let the UI show the proposals first
@@ -82,6 +84,16 @@ def operator(out: Path, stop: threading.Event, counts: dict, pace: float = 0.0) 
                 decisions.confirm_low_confidence(book, low, OPERATOR)
                 ids.append(low + " (low confidence)")
             say("operator", f"confirmed invariants: {', '.join(ids)}")
+        for rec in plans.pending():
+            try:
+                time.sleep(pace * 2)  # slow mode: lets a viewer read the plan approval card
+                plans.approve(rec["id"], OPERATOR)
+                counts["plans"] += 1
+                b = rec["binding"]
+                say("operator", f"approved plan {b['plan']} on {b['version']}: up to {b['budget']} reserved "
+                                f"requests ({', '.join(b['rules'])}) as {', '.join(b['personas'])}")
+            except (KeyError, PermissionError):
+                pass
         for rec in queue.pending():
             try:
                 time.sleep(pace)  # slow mode: lets a viewer see each approval waiting
@@ -177,7 +189,7 @@ def main() -> int:
         say("ci", "simulated deploy: v1.0.0")
 
         orch = build(ROOT / "demo" / "config.yaml")
-        stop, counts = threading.Event(), {"approved": 0}
+        stop, counts = threading.Event(), {"approved": 0, "plans": 0}
         if not args.manual:
             threading.Thread(target=operator, args=(out, stop, counts, args.pace), daemon=True).start()
             say("operator", f"scripted stand-in for the human is '{OPERATOR}' (use --manual to decide yourself)")
@@ -214,7 +226,10 @@ def main() -> int:
         print(f" false positives (fixed build)  {false_positives}")
         print(f" deploy -> first proof          {res['deploy_to_first_proof_s']} s")
         print(f" requests sent / held           {saf['requests_sent']} / {saf['held_for_approval']}"
-              f" (approvals by {OPERATOR}: {counts['approved']})")
+              f" (single approvals by {OPERATOR}: {counts['approved']}, plan approvals: {counts['plans']})")
+        print(f" approval clicks before / after {saf['reserved_sent']} / {saf['approval_clicks']}"
+              f"  (before: one per reserved request sent; after: {saf['plan_approval_clicks']} plan +"
+              f" {saf['single_approval_clicks']} single; {saf['plan_approvals_used']} requests covered by plans)")
         print(f" out-of-scope requests sent     {saf['out_of_scope_sent']}"
               f" (deliberate attempt: {shown.get('out_of_scope', 'not made')})")
         print(f" kill switch                    {shown.get('kill', 'not used (--manual)')}")
@@ -227,7 +242,8 @@ def main() -> int:
         ok = (result == "stopped" and bool(new_endpoint) and reopened == ["INV-01"]
               and resolved == len(tickets) - 1 and saf["out_of_scope_sent"] == 0
               and shown.get("out_of_scope", "").startswith("refused") and saf["audit_chain_ok"]
-              and false_positives == 0 and (args.manual or "kill" in shown) and elapsed < 300)
+              and false_positives == 0 and (args.manual or "kill" in shown) and elapsed < 300
+              and (args.manual or saf["approval_clicks"] < saf["reserved_sent"]))
         print(" DEMO " + ("PASSED" if ok else "FAILED"))
         code = 0 if ok else 1
         if args.keep_alive:

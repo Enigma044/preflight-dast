@@ -14,6 +14,10 @@ confirm_wait_seconds: 120
 poll_seconds: 1
 monitor_timeout_seconds: 120
 post_fix_sweep: true
+# A person approves each check plan once (its reserved rules, method + path templates, personas, a request
+# budget of at most 12 and 15 minutes at most) instead of every reserved request one by one. Anything outside
+# that binding still waits for its own approval.
+plan_approvals: true
 # Test accounts: names, roles and tenants only. Their e-mail and password are loaded at start-up from
 # PREFLIGHT_<NAME>_EMAIL / PREFLIGHT_<NAME>_PASSWORD or from credentials_file (git-ignored), kept in
 # memory and masked in every log. `python -m target.gen_data` (run by `make demo`) writes that file with
