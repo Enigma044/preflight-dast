@@ -10,13 +10,17 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import time
 import traceback
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from . import bugs, identity
 from .bugs import vulnerable
@@ -39,6 +43,30 @@ async def catch_errors(request: Request, call_next):
                 status_code=500,
             )
         return JSONResponse({"error": "internal error"}, status_code=500)
+
+
+def _finite(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_finite(v) for v in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, exc: RequestValidationError):
+    """FastAPI's own 422, except that Infinity or NaN echoed from the body is sent as text: JSON
+    cannot carry them, so the response failed to encode and the client got a 500."""
+    return JSONResponse({"detail": _finite(jsonable_encoder(exc.errors()))}, status_code=422)
+
+
+@app.exception_handler(UnicodeDecodeError)
+async def body_not_utf8(request: Request, exc: UnicodeDecodeError):
+    """FastAPI decodes a body sent with no content type as UTF-8 and lets the error out. It is the
+    client's mistake, so a 400 in both builds; S20 is about leaking real server errors."""
+    return JSONResponse({"detail": "request body is not valid UTF-8"}, status_code=400)
 
 
 # ---------------------------------------------------------------------------------- models
@@ -206,12 +234,14 @@ async def login(body: LoginIn, response: Response):
     user = next((u for u in world.users.values() if u.email == email), None)
     fails, since = world.failed_logins.get(email, (0, 0.0))
     if (not vulnerable("S18") and fails >= CONFIG.lockout_after
-            and time.time() - since < CONFIG.lockout_window):
+            and world.now() - since < CONFIG.lockout_window):
         fail(429, "account temporarily locked")
     if user is None:
         fail(401, "unknown user" if vulnerable("S18") else "invalid credentials")  # S18 enumeration
-    if not check_password(user.id, body.password):
-        world.failed_logins[email] = (fails + 1, time.time())
+    # Count the attempt before the slow hash, which runs in a thread so it does not stall every other
+    # request. Counted after it, parallel guesses would all pass the lockout check above together.
+    world.failed_logins[email] = (fails + 1, world.now())
+    if not await run_in_threadpool(check_password, user.id, body.password):
         fail(401, "wrong password" if vulnerable("S18") else "invalid credentials")
     world.failed_logins.pop(email, None)
     sess = new_session(user.id)  # always a fresh server-chosen id: a planted cookie is never adopted
@@ -454,9 +484,12 @@ async def supplier_webhook(request: Request):
             fail(401, "bad signature")
     try:
         data = json.loads(raw)
-        b = world.bookings[data["booking_id"]]
-    except (ValueError, KeyError):
+    except ValueError:
         fail(400, "bad payload")
+    if not (isinstance(data, dict) and isinstance(data.get("booking_id"), str)
+            and isinstance(data.get("supplier_status", ""), str)):
+        fail(400, "bad payload")
+    b = world.bookings.get(data["booking_id"]) or fail(400, "bad payload")
     b["supplier_status"] = data.get("supplier_status", "confirmed")
     if b["supplier_status"] == "confirmed" and b["status"] == "pending_payment":
         b["status"] = "paid"  # the forged callback marks an unpaid booking as paid

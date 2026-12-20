@@ -41,26 +41,70 @@ def _json(text: str | None) -> Any:
         return None
 
 
-def load_steps(har_path: Path | str) -> list[Step]:
-    """Read HAR entries in order and attribute each to the session that logged in before it."""
-    har = json.loads(Path(har_path).read_text(encoding="utf-8"))
+class HarError(ValueError):
+    """The file is not a HAR this parser can use at all (too big, not JSON, no log.entries)."""
+
+
+# Loading takes about 5.6x the file size in memory, and it happens twice per cycle: 32 MB peaks near
+# 180 MB. The recorded journeys of the demo are 53 KB.
+MAX_HAR_BYTES = 32_000_000
+
+
+def _obj(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _named(items: Any, what: str) -> list[dict[str, Any]]:
+    if not isinstance(items, list) or not all(
+            isinstance(i, dict) and isinstance(i.get("name"), str) and isinstance(i.get("value"), str)
+            for i in items):
+        raise ValueError(f"{what} must be a list of name/value strings")
+    return items
+
+
+def load_steps(har_path: Path | str, skipped: list[str] | None = None) -> list[Step]:
+    """Read HAR entries in order and attribute each to the session that logged in before it.
+
+    An entry that is not a well-formed request/response pair is left out, and why is added to
+    ``skipped``; one bad entry never stops the run. ``Step.idx`` is the step's position in the list."""
+    p = Path(har_path)
+    try:
+        size = p.stat().st_size
+        if size > MAX_HAR_BYTES:
+            raise HarError(f"{p}: {size:,} bytes is over the {MAX_HAR_BYTES:,}-byte limit for recorded "
+                           "journeys; record fewer journeys or leave out response bodies")
+        har = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:  # bad UTF-8 and bad JSON are ValueErrors
+        if isinstance(exc, HarError):
+            raise
+        raise HarError(f"{p}: cannot read the HAR: {exc}") from exc
+    entries = _obj(_obj(har).get("log")).get("entries")
+    if not isinstance(entries, list):
+        raise HarError(f"{p}: not a HAR file (no log.entries list)")
     steps: list[Step] = []
     session = role = tenant = None
-    for i, entry in enumerate(har["log"]["entries"]):
-        req, resp = entry["request"], entry["response"]
-        path = _ROOT_URL.sub("", req["url"]).split("?")[0]
-        body = _json((req.get("postData") or {}).get("text"))
-        rjson = _json(resp.get("content", {}).get("text"))
-        if path.endswith("/auth/login") and resp["status"] == 200 and isinstance(body, dict):
+    for i, entry in enumerate(entries):
+        try:
+            req, resp = entry["request"], entry["response"]
+            method, url, status = req["method"], req["url"], resp["status"]
+            if not (isinstance(method, str) and isinstance(url, str) and type(status) is int):
+                raise ValueError("method and url must be strings and status an integer")
+            query = {q["name"]: q["value"] for q in _named(req.get("queryString", []), "queryString")}
+            has_auth = any(h["name"].lower() == "authorization"
+                           for h in _named(req.get("headers", []), "headers"))
+            body = _json(_obj(req.get("postData")).get("text"))
+            rjson = _json(_obj(resp.get("content")).get("text"))
+        except (KeyError, TypeError, ValueError) as exc:
+            if skipped is not None:
+                skipped.append(f"entry {i}: {type(exc).__name__}: {exc}"[:200])
+            continue
+        path = _ROOT_URL.sub("", url).split("?")[0]
+        if path.endswith("/auth/login") and status == 200 and isinstance(body, dict):
             session = body.get("email")
-            user = (rjson or {}).get("user", {})
+            user = _obj(_obj(rjson).get("user"))
             role, tenant = user.get("role"), user.get("tenant_id")
-        steps.append(Step(
-            i, req["method"], path, templatize(path),
-            {q["name"]: q["value"] for q in req.get("queryString", [])},
-            body, resp["status"], rjson, session, role, tenant,
-            any(h["name"].lower() == "authorization" for h in req.get("headers", [])),
-        ))
+        steps.append(Step(len(steps), method, path, templatize(path), query, body, status, rjson,
+                          session, role, tenant, has_auth))
     return steps
 
 

@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 dependencies = ["httpx>=0.27", "pyyaml>=6", "pydantic>=2.6"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.5", "fastapi>=0.110", "uvicorn>=0.29"]
+dev = ["pytest>=8", "ruff>=0.5", "fastapi>=0.110", "uvicorn>=0.29", "httpx2>=2.18"]
 
 [tool.setuptools.packages.find]
 include = ["preflight*"]
@@ -14,7 +14,8 @@ include = ["preflight*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-q"
+addopts = "-q -m 'not slow'"  # `pytest -m slow` (or `make soak`) runs the slow ones
+markers = ["slow: long-running soak tests, skipped by default"]
 
 [tool.ruff]
 line-length = 110
