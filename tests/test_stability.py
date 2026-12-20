@@ -546,9 +546,10 @@ def test_expired_approvals_are_dropped_when_the_queue_is_next_written(tmp_path):
     q.deny(denied, "alice", "no")
     now[0] += 50
     live = q.request("refund", "POST", "http://127.0.0.1:8000/c", "fp-c", "agent", "t")["id"]
-    assert set(json.loads((tmp_path / "approvals.json").read_text())) == {used, denied, live}
+    # the used one left the file when it was claimed; the denied one stays until it expires
+    assert set(json.loads((tmp_path / "approvals.json").read_text())) == {denied, live}
 
-    now[0] += 60  # the first two are past their expiry (plus clock skew), the third is not
+    now[0] += 60  # the denied one is past its expiry (plus clock skew), the live one is not
     q.request("refund", "POST", "http://127.0.0.1:8000/d", "fp-d", "agent", "t")
     kept = json.loads((tmp_path / "approvals.json").read_text())
     assert used not in kept and denied not in kept and live in kept and len(kept) == 2
@@ -1260,3 +1261,39 @@ def test_masking_cost_does_not_grow_with_the_number_of_learned_secrets():
     small, large = cost(590), cost(5900)  # ten deploy cycles of logins, and a hundred
     redaction.forget_all()
     assert large < small * 4, (small, large)  # matching each value in turn: about 12 times
+
+
+def test_a_used_approval_leaves_the_queue_file_and_cannot_be_used_again(tmp_path):
+    import json
+
+    from preflight.safety.approval import ApprovalQueue
+
+    q = ApprovalQueue(tmp_path / "approvals.json")
+    for i in range(50):
+        rec = q.request("refund", "POST", f"http://t/x/{i}", f"fp{i}", "agent", "check")
+        q.approve(rec["id"], "alice")
+        assert q.claim(rec["id"], f"fp{i}")["consumed"] is True
+        assert q.claim(rec["id"], f"fp{i}") is None and not q.is_approved(rec["id"], f"fp{i}")
+    waiting = q.request("refund", "POST", "http://t/y", "fpy", "agent", "check")
+    q.consume(q.request("refund", "POST", "http://t/z", "fpz", "agent", "check")["id"])
+    # the audit chain is the record of what was used; the file keeps only what can still be decided
+    assert list(json.loads((tmp_path / "approvals.json").read_text())) == [waiting["id"]]
+
+
+def test_a_rebuilt_trie_frees_the_one_it_replaces(monkeypatch):
+    import gc
+    import weakref
+
+    from preflight.safety import redaction
+
+    monkeypatch.setattr(redaction, "RECENT_MAX", 10)
+    redaction.forget_all()
+    tries = []
+    for round_ in range(4):
+        for i in range(12):
+            redaction.learn(f"secret-{round_}-{i:04d}-value")
+        redaction._mask_known("rebuild the trie now")
+        tries.append(weakref.ref(redaction._compiled))
+    gc.collect()
+    assert [t() is not None for t in tries] == [False, False, False, True]  # re's own cache kept them all
+    redaction.forget_all()

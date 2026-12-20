@@ -211,11 +211,12 @@ class ApprovalQueue:
             return {}
 
     def _save(self, items: dict) -> None:
-        # Drop records past their expiry: none can be approved or used again (a used approval is also on the
-        # audit chain, which the gateway reads), and keeping them made every write rewrite all of history.
+        # Keep only records that can still be decided or used. Expired and used ones can never be used again
+        # (a used approval is on the audit chain, which the gateway reads, so putting it back in this file
+        # does not revive it), and keeping them made every approved request reread and rewrite them all.
         now = self._clock()
-        items = {k: r for k, r in items.items()
-                 if now <= min(r.get("expires", math.inf), r["created"] + self.ttl_s) + _CLOCK_SKEW_S}
+        items = {k: r for k, r in items.items() if not r.get("consumed")
+                 and now <= min(r.get("expires", math.inf), r["created"] + self.ttl_s) + _CLOCK_SKEW_S}
         replace_file(self.path, json.dumps(items, indent=1))
 
     def _locked(self):
