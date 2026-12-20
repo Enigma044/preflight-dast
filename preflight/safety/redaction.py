@@ -212,6 +212,11 @@ def is_sensitive_key(name: str) -> bool:
     return bool(_SENSITIVE_KEY.search(name))
 
 
+def is_personal_key(name: str) -> bool:
+    """True for a field named in sensitive_fields.yaml (passport, date of birth, phone, margin ...)."""
+    return _kind(name) == _FIELD
+
+
 def redact_headers(headers: dict[str, Any]) -> dict[str, Any]:
     return {k: (REDACTED if _SENSITIVE_KEY.search(k) or k.lower() == "x-api-key" else scrub(str(v)))
             for k, v in headers.items()}
