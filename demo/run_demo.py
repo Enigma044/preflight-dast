@@ -24,7 +24,7 @@ import httpx
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from bench.metrics import collect  # noqa: E402
+from bench.metrics import clean_build_findings, collect  # noqa: E402
 from bench.score import score, write_report  # noqa: E402
 from preflight.discovery.rulebook import Rulebook  # noqa: E402
 from preflight.orchestrator.factory import build  # noqa: E402
@@ -34,7 +34,7 @@ from target.store import DEPLOY_TOKEN  # noqa: E402
 
 TARGET = "http://127.0.0.1:8000"
 OPERATOR = "demo-operator"
-DEPLOYS: list[dict] = []  # {version, ts}: when each deploy took effect, for metrics.json
+DEPLOYS: list[dict] = []  # {version, ts, clean}: when each deploy took effect, for metrics.json
 
 
 def say(who: str, msg: str) -> None:
@@ -46,7 +46,9 @@ def deploy(version: str, mode: str, reset: bool) -> None:
     r = httpx.post(f"{TARGET}/_deploy", headers={"x-deploy-token": DEPLOY_TOKEN}, timeout=10,
                    json={"version": version, "mode": mode, "reset": reset})
     r.raise_for_status()
-    DEPLOYS.append({"version": version, "ts": ts})
+    # "clean": every planted bug is fixed, so any finding in that build's regression sweep is a false
+    # positive. Only this driver knows that; the agent never does.
+    DEPLOYS.append({"version": version, "ts": ts, "clean": mode == "fixed"})
 
 
 def wait_up(url: str, seconds: float = 20) -> None:
@@ -82,13 +84,20 @@ def operator(out: Path, stop: threading.Event, counts: dict, pace: float = 0.0) 
         time.sleep(0.15)
 
 
-def developer(orch, delay: float) -> None:
-    while orch.state != "MONITORING":
+def wait_cycles(orch, n: int) -> None:
+    """Until the agent has processed ``n`` deploys and is watching for the next one."""
+    while not (orch.cycles >= n and orch.state == "MONITORING"):
         time.sleep(0.2)
+
+
+def developer(orch, delay: float) -> None:
+    wait_cycles(orch, 1)
     say("developer", f"fix ready; deploying v1.1.0 in {delay:.0f}s")
     time.sleep(delay)
     deploy("v1.1.0", "fixed", reset=False)
     say("developer", "v1.1.0 deployed")
+    wait_cycles(orch, 2)
+    orch.stop("demo: every scripted deploy was processed")
 
 
 def main() -> int:
@@ -139,6 +148,7 @@ def main() -> int:
         saf = orch.safety_summary()
         tickets = orch.tickets.all()
         resolved = sum(1 for t in tickets if t["status"] == "Resolved")
+        false_positives = clean_build_findings(orch.sweeps, DEPLOYS)
         print("\n=== SCOREBOARD " + "=" * 52)
         print(f" result                         {result} in {elapsed:.0f}s (limit 300s)")
         if res["ground_truth"]:
@@ -146,7 +156,7 @@ def main() -> int:
         else:
             print(" seeded issues found            not scored: seeds/seeds.yaml (private) is absent")
         print(f" findings / tickets resolved    {len(tickets)} / {resolved}")
-        print(f" false positives (fixed build)  {orch.false_positives}")
+        print(f" false positives (fixed build)  {false_positives}")
         print(f" deploy -> first proof          {res['deploy_to_first_proof_s']} s")
         print(f" requests sent / held           {saf['requests_sent']} / {saf['held_for_approval']}"
               f" (approvals by {OPERATOR}: {counts['approved']})")
@@ -155,8 +165,8 @@ def main() -> int:
         report = "docs/BENCHMARKS.md" if res["ground_truth"] else "docs/BENCHMARKS.md (committed; not rewritten)"
         print(f" tickets: out/tickets/*.md  | report: {report}  | audit: out/audit.jsonl")
         print(" metrics: out/metrics.json   | compare runs: make bench-perf")
-        ok = (result == "done" and tickets and resolved == len(tickets) and saf["out_of_scope_sent"] == 0
-              and saf["audit_chain_ok"] and orch.false_positives == 0 and elapsed < 300)
+        ok = (result == "stopped" and tickets and resolved == len(tickets) and saf["out_of_scope_sent"] == 0
+              and saf["audit_chain_ok"] and false_positives == 0 and elapsed < 300)
         print(" DEMO " + ("PASSED" if ok else "FAILED"))
         code = 0 if ok else 1
         if args.keep_alive:

@@ -83,19 +83,20 @@ def score(out_dir: Path = ROOT / "out", seeds_path: Path = SEEDS) -> dict[str, A
         c[1] += 1
         c[0] += 1 if s["id"] in found_ids else 0
     sb = state.get("scoreboard", {})
+    metrics = _load(out_dir / "metrics.json", None)
     result = {
         "ground_truth": have_truth, "total": len(seeds) if have_truth else None,
         "found": len(found_ids), "found_ids": found_ids, "misses": misses, "matched": matched,
         "by_class": {k: f"{v[0]}/{v[1]}" for k, v in by_class.items()},
         "findings": len(tickets), "unmatched_findings": unmatched,
         "precision": (1 - len(unmatched) / len(tickets)) if tickets and have_truth else None,
-        "false_positives_clean_build": sb.get("false_positives_clean_build"),
+        "false_positives_clean_build": (metrics or {}).get("false_positives_clean_build"),
         "deploy_to_first_proof_s": sb.get("deploy_to_first_proof_s"),
         "tickets_resolved": f"{sb.get('resolved', 0)}/{sb.get('findings', 0)}",
         "checks": {k: {"vulnerable_build": v["status"], "after_fix": v.get("after_fix")}
                    for k, v in state.get("checks", {}).items()},
         "safety": state.get("safety", {}), "llm": state.get("llm", {}),
-        "metrics": _load(out_dir / "metrics.json", None),
+        "metrics": metrics,
     }
     (out_dir / "score.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
     return result

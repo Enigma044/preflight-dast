@@ -9,6 +9,7 @@ tampered with; the run stops until a human releases the switch and restarts it.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import Any
 
@@ -19,6 +20,7 @@ from preflight.discovery.rules import propose_from_graph
 from preflight.execution.client import ApiClient
 from preflight.execution.flow import Flow
 from preflight.execution.oracle import CheckContext
+from preflight.execution.registry import check_for
 from preflight.execution.verifier import verify
 from preflight.knowledge.graph import KnowledgeGraph
 from preflight.llm import LLMClient, load_llm_config
@@ -57,7 +59,11 @@ class Orchestrator:
         self.snapshot: watcher.Snapshot | None = None
         self.t_detect = time.time()
         self.first_proof_s: float | None = None  # seconds from deploy detection to first proof
-        self.false_positives: int | None = None
+        self.sweeps: dict[str, list[str]] = {}  # version -> checks with a finding in its regression sweep
+        self.ran: set[str] = set()  # signatures of plans already verified once
+        self.cycles = 0
+        self._stop = threading.Event()
+        self._stop_reason = "stopped by the operator"
         self.checks: dict[str, Any] = {}
         self.milestones: dict[str, dict[str, float]] = {}  # version -> milestone -> wall-clock time
         self.state = "IDLE"
@@ -94,38 +100,99 @@ class Orchestrator:
                      for t in tickets],
             scoreboard={"findings": len(tickets),
                         "resolved": sum(1 for t in tickets if t["status"] == "Resolved"),
-                        "checks_run": len(self.checks), "false_positives_clean_build": self.false_positives,
+                        "checks_run": len(self.checks), "sweep_findings": self.sweeps,
                         "deploy_to_first_proof_s": first},
         )
 
     # -- the run ----------------------------------------------------------------------------------
+    def stop(self, reason: str = "stopped by the operator") -> None:
+        """End the run at the next safe point: while waiting for a deploy, or after the current cycle."""
+        self._stop_reason = reason
+        self._stop.set()
+
     def run(self) -> str:
+        """Process every deploy until stopped. Returns "stopped" (``stop()`` or Ctrl-C), "timeout" (no
+        person confirmed the first deploy's invariants in time, or no deploy came within
+        ``monitor_timeout_s`` when that is set) or "paused" (a safety stop that was not released)."""
+        snap: watcher.Snapshot | None = None
         try:
-            snap = watcher.poll(self.client)
-            self.snapshot, self.t_detect = snap, time.time()
-            self._mark("detected", self.t_detect)
-            self._to("DETECTING", f"deploy detected: none -> {snap.version} (bundle {snap.bundle})")
-            self._deploy_cycle()
-            self._to("MONITORING", "waiting for the next deploy (the fix)")
-            nxt = self._wait_for_deploy()
-            if nxt is None:
-                self._to("DONE", "no new deploy before the monitor timeout; open tickets stay open")
-                return "timeout"
-            self._retest_cycle(nxt)
-            return "done"
-        except KillSwitchEngaged as exc:
-            self._to("PAUSED_SAFETY", f"stopped by the safety layer: {exc}")
-            return "paused"
+            while True:
+                try:
+                    self._cycle(snap or watcher.poll(self.client))
+                    self._to("MONITORING", "watching for the next deploy")
+                    snap = self._wait_for_deploy()
+                    if snap is None:
+                        self._to("STOPPED", f"{self._stop_reason}; {self._ticket_summary()}")
+                        return "stopped"
+                except KillSwitchEngaged as exc:
+                    if not self._await_release(str(exc)):
+                        return "paused"
+                    snap = None  # resume: look at what is deployed now and redo that deploy's cycle
         except TimeoutError as exc:
-            self._to("DONE", f"stopped: {exc}")
+            self._to("STOPPED", f"stopped: {exc}; {self._ticket_summary()}")
             return "timeout"
+        except KeyboardInterrupt:
+            self._to("STOPPED", f"stopped with Ctrl-C; {self._ticket_summary()}")
+            return "stopped"
+
+    def _ticket_summary(self) -> str:
+        left, total = len(self.tickets.open_tickets()), len(self.tickets.all())
+        return f"{total - left} of {total} tickets resolved, {left} open"
+
+    def _await_release(self, reason: str) -> bool:
+        """Safety stop: wait for a named person to release the kill switch, then resume. A stop caused
+        by tampering or a refused policy is not resumed: the gateway would trip again, so it needs a
+        restart after a person has looked at it."""
+        self._to("PAUSED_SAFETY", f"stopped by the safety layer: {reason}")
+        self._publish()
+        if "tampered" in reason or "policy refused" in reason:
+            self._to("PAUSED_SAFETY", "an integrity stop is not resumed in this process; restart after "
+                                      "review")
+            return False
+        self._to("PAUSED_SAFETY", "waiting for a named person to release the kill switch")
+        while self.gw.killswitch.is_engaged():
+            if self._stop.wait(0.2):
+                return False
+        self.gw.audit.append("agent_action", action="resume_after_safety_pause", reason=reason)
+        self._to("DETECTING", "kill switch released; resuming with the deploy that is live now")
+        return True
 
     def _context(self) -> CheckContext:
         assert self.recon is not None
         return CheckContext(self.client, Flow(self.client, load_steps(self.cfg.har)),
                             self.cfg.accounts, self.recon.amap.to_dict())
 
-    def _deploy_cycle(self) -> None:
+    def _cycle(self, snap: watcher.Snapshot) -> None:
+        """One deploy: map and diff, propose, confirm, then test in priority order:
+        1. checks that are new or whose endpoint was added or changed, riskiest first;
+        2. retests of open tickets;
+        3. a regression sweep of every other confirmed check."""
+        old, first = self.snapshot, self.cycles == 0
+        self.snapshot, self.t_detect = snap, time.time()
+        self._mark("detected", self.t_detect)
+        same = old is not None and old.version == snap.version
+        self._to("DETECTING", f"deploy {'resumed' if same else 'detected'}: "
+                              f"{old.version if old else 'none'} -> {snap.version} "
+                              f"(bundle {'changed' if old and old.bundle != snap.bundle else snap.bundle})")
+        self._map()
+        self._propose()
+        self._await_confirmation(strict=first)
+        self._plan()
+        last = self.graph.deployments[-1] if self.graph else {"added": [], "changed": []}
+        moved = {tuple(n.removeprefix("endpoint:").split(" ", 1)) for n in last["added"] + last["changed"]}
+        fresh = sorted((p for p in self.plans.values()
+                        if _signature(p) not in self.ran or (p.method, p.endpoint) in moved), key=_priority)
+        done = self._run_checks(fresh, "new")
+        done |= self._retest(skip=done)
+        if self.cfg.post_fix_sweep and not first:
+            self._run_checks([p for i, p in sorted(self.plans.items()) if i not in done], "sweep")
+        self._mark("checks_done")
+        self._active_discovery()
+        self._mark("cycle_done")
+        self.cycles += 1
+        self._publish()
+
+    def _map(self) -> None:
         self._to("MAPPING", "building the API map from the bundle, recorded journeys and logs (no spec)")
         self.recon = build_map(self.cfg, self.client)
         (self.cfg.out_dir / "openapi.json").write_text(
@@ -140,6 +207,8 @@ class Orchestrator:
         self._update_knowledge(active=False)
         self.ctx = self._context()
 
+    def _propose(self) -> None:
+        assert self.recon is not None
         self._to("PROPOSING", f"asking {self.llm.name} which catalogued invariants apply where")
         threshold = load_llm_config()["escalate_below_confidence"]
         amap = self.recon.amap.to_dict()
@@ -165,12 +234,9 @@ class Orchestrator:
         if carried["carried"]:
             self._to("PROPOSING", f"{carried['carried']} earlier decisions carry over; "
                                   f"{len(self.rulebook.awaiting_confirmation())} proposals need a person")
-        self.rs.set(llm={"client": self.llm.name, **prov},
-                    invariants=[{**v["invariant"], "status": v["status"],
-                                 "low_confidence": v["low_confidence"]}
-                                for v in self.rulebook.data()["items"].values()])
-        self._await_confirmation()
+        self.rs.set(llm={"client": self.llm.name, **prov}, invariants=self._invariant_rows())
 
+    def _plan(self) -> None:
         confirmed = self.rulebook.confirmed()
         self._to("PLANNING", f"{len(confirmed)} confirmed invariants; one check plan each")
         planned = plan_checks(self.llm, confirmed)
@@ -180,10 +246,11 @@ class Orchestrator:
                              rejected=len(planned.rejected), unplanned=planned.unplanned)
         self.unplanned = planned.unplanned
         self._write_plan()
-        self._run_checks()
-        self._mark("checks_done")
-        self._active_discovery()
-        self._mark("cycle_done")
+
+    def _invariant_rows(self) -> list[dict[str, Any]]:
+        return [{**v["invariant"], "status": v["status"], "low_confidence": v["low_confidence"],
+                 "decided_by": v["decided_by"], "active": v.get("active", True)}
+                for v in self.rulebook.data()["items"].values()]
 
     def _update_knowledge(self, active: bool) -> None:
         assert self.recon is not None and self.snapshot is not None
@@ -217,86 +284,103 @@ class Orchestrator:
                                 "(GET and OPTIONS only)")
             self._update_knowledge(active=True)
 
-    def _await_confirmation(self) -> None:
+    def _await_confirmation(self, strict: bool) -> None:
+        """Wait for a person to decide on the open proposals. On the first deploy nothing can run
+        without them, so running out of time ends the run; later, the confirmed checks go ahead and the
+        open proposals wait for the next deploy."""
+        if not self.rulebook.awaiting_confirmation():
+            return
         self._to("AWAITING_CONFIRM", "waiting for a human to confirm the proposed invariants")
         deadline = time.monotonic() + self.cfg.confirm_wait_s
         while self.rulebook.awaiting_confirmation():
             self.gw.killswitch.check()
             if time.monotonic() > deadline:
-                raise TimeoutError("no human confirmed the invariants in time")
+                if strict or not self.rulebook.confirmed():
+                    raise TimeoutError("no human confirmed the invariants in time")
+                self._to("AWAITING_CONFIRM", f"{len(self.rulebook.awaiting_confirmation())} proposals still "
+                                             "wait for a person; going ahead with the confirmed checks")
+                break
             time.sleep(0.2)
-        self.rs.set(invariants=[{**v["invariant"], "status": v["status"],
-                                 "low_confidence": v["low_confidence"], "decided_by": v["decided_by"]}
-                                for v in self.rulebook.data()["items"].values()])
+        self.rs.set(invariants=self._invariant_rows())
 
-    def _run_checks(self) -> None:
+    def _run_checks(self, plans: list[CheckPlan], phase: str) -> set[str]:
+        """Verify each plan; file or update a ticket for each finding. ``phase`` is "new" (first run, or
+        the endpoint changed) or "sweep" (regression sweep). Returns the instance ids that ran."""
         assert self.ctx is not None and self.snapshot is not None
-        for inv, plan in sorted(self.plans.items()):
-            self._to("CHECKING", f"{inv} {plan.check}: normal flow + one controlled variation")
+        version = self.snapshot.version
+        if phase == "sweep" and plans:
+            self._to("RETESTING", f"regression sweep: {len(plans)} confirmed checks on {version}")
+        found: list[str] = []
+        for plan in plans:
+            inv = plan.invariant_id
+            if phase == "new":
+                self._to("CHECKING", f"{inv} {plan.check}: normal flow + one controlled variation")
             t0 = time.time()
             verdict = verify(self.ctx, plan)
-            self.checks[inv] = {"check": plan.check, "endpoint": plan.endpoint,
-                                "status": verdict.status, "reason": verdict.reason,
-                                "trials": verdict.trials, "seconds": round(time.time() - t0, 1)}
+            result = {"status": verdict.status, "reason": verdict.reason, "trials": verdict.trials,
+                      "seconds": round(time.time() - t0, 1), "version": version}
+            if inv in self.checks:
+                self.checks[inv].update(after_fix=verdict.status, latest=result)
+            else:
+                self.checks[inv] = {"check": plan.check, "endpoint": plan.endpoint, **result}
+            self.ran.add(_signature(plan))
             self.rs.set(waiting_approval=None)
             if verdict.finding:
+                found.append(inv)
                 if self.first_proof_s is None:
                     self.first_proof_s = round(time.time() - self.t_detect, 1)
                 self._mark("first_finding")
                 self._to("REPORTING", f"{inv}: violated twice with a passing control; filing a ticket")
                 tri = triage([verdict.finding])[0]
-                self.tickets.file(tri, plan, self.snapshot.version, time.time() - self.t_detect)
+                self.tickets.file(tri, plan, version, time.time() - self.t_detect)
+        if phase == "sweep":
+            self.sweeps[version] = found
+            what = f"{len(found)} findings: {', '.join(found)}" if found else "nothing found"
+            self._to("RETESTING", f"regression sweep on {version}: {what}")
         self._publish()
+        return {p.invariant_id for p in plans}
+
+    def _retest(self, skip: set[str]) -> set[str]:
+        """Re-run the stored reproduction of every open ticket not already re-verified this cycle."""
+        assert self.ctx is not None and self.snapshot is not None
+        todo = [t for t in self.tickets.open_tickets() if t["invariant_id"] not in skip]
+        if not todo:
+            return set()
+        self._to("RETESTING", f"re-running the stored reproduction for {len(todo)} open tickets")
+        for t in todo:
+            result = retest_ticket(self.ctx, self.tickets, t["id"], self.snapshot.version)
+            self._to("RETESTING", f"{t['id']}: {result}")
+        self._publish()
+        return {t["invariant_id"] for t in todo}
 
     def _wait_for_deploy(self) -> watcher.Snapshot | None:
-        deadline = time.monotonic() + self.cfg.monitor_timeout_s
-        while time.monotonic() < deadline:
+        """The next deploy, or None once ``stop()`` is called. With ``monitor_timeout_s`` set, raises
+        TimeoutError when no deploy comes in that time; 0 waits for ever."""
+        limit = self.cfg.monitor_timeout_s
+        deadline = time.monotonic() + limit if limit else None
+        while not self._stop.is_set():
             self.gw.killswitch.check()
             snap = watcher.poll(self.client)
             # A poll reads the version and the bundle separately, so a deploy landing in between gives a
             # torn snapshot (old version, new bundle). Accept a change only when a second poll agrees.
             if snap.changed_from(self.snapshot) and watcher.poll(self.client) == snap:
                 return snap
-            time.sleep(self.cfg.poll_s)
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError(f"no new deploy within {limit:.0f} s")
+            self._stop.wait(self.cfg.poll_s)
         return None
 
-    def _retest_cycle(self, snap: watcher.Snapshot) -> None:
-        old = self.snapshot
-        self.snapshot, self.t_detect = snap, time.time()
-        self._mark("detected", self.t_detect)
-        self._to("DETECTING", f"deploy detected: {old.version if old else '?'} -> {snap.version} "
-                              f"(bundle {'changed' if old and old.bundle != snap.bundle else 'same'})")
-        previous = self.recon.amap.keys() if self.recon else set()
-        self._to("MAPPING", "re-mapping to see what changed")
-        self.recon = build_map(self.cfg, self.client)
-        new = sorted(self.recon.amap.keys() - previous)
-        self._to("MAPPING", f"{len(new)} new endpoints since the last map"
-                            + (" (no new invariants run in the MVP)" if new else ""))
-        self._update_knowledge(active=False)
-        self.ctx = self._context()
-        self._to("RETESTING", f"re-running the stored reproduction for {len(self.tickets.open_tickets())} "
-                              "open tickets")
-        for t in self.tickets.open_tickets():
-            result = retest_ticket(self.ctx, self.tickets, t["id"], snap.version)
-            self._to("RETESTING", f"{t['id']}: {result}")
-        if self.cfg.post_fix_sweep:
-            self._sweep()
-        self._mark("checks_done")
-        self._active_discovery()
-        self._mark("cycle_done")
-        left = len(self.tickets.open_tickets())
-        self._to("DONE", f"{len(self.tickets.all()) - left} of {len(self.tickets.all())} tickets resolved"
-                         f"; {left} still open")
 
-    def _sweep(self) -> None:
-        """Run every check once more on the new build: any finding here is a regression or a
-        false positive, and is counted on the scoreboard."""
-        assert self.ctx is not None
-        self._to("RETESTING", "regression sweep: all invariants on the new build")
-        count = 0
-        for inv, plan in sorted(self.plans.items()):
-            v = verify(self.ctx, plan)
-            count += 1 if v.status == "finding" else 0
-            self.checks[inv]["after_fix"] = v.status
-        self.false_positives = count
-        self._publish()
+_RISK_ORDER = {"money": 0, "state_change": 2, "read": 3}
+
+
+def _priority(plan: CheckPlan) -> tuple[int, str]:
+    """Business risk first: money, then exposed personal data, then privilege, then other reads."""
+    spec = check_for(plan.check)
+    rank = 1 if spec.vuln_class == "data_exposure" else _RISK_ORDER.get(spec.risk, 3)
+    return rank, plan.invariant_id
+
+
+def _signature(plan: CheckPlan) -> str:
+    """A check counts as already run only with exactly this plan: changed parameters run it again."""
+    return json.dumps(plan.model_dump(), sort_keys=True)

@@ -70,6 +70,14 @@ def archived_events(out_dir: Path) -> list[dict[str, Any]]:
     return [json.loads(x) for x in lines if x.strip()]
 
 
+def clean_build_findings(sweeps: dict[str, list[str]], deploys: list[dict[str, Any]]) -> int | None:
+    """Findings in the regression sweep of the deploys the driver marked ``clean`` (every bug fixed).
+    Only the driver knows which builds are clean; the agent records what each sweep found. None when
+    no clean build was swept."""
+    clean = [d["version"] for d in deploys if d.get("clean") and d["version"] in sweeps]
+    return sum(len(sweeps[v]) for v in clean) if clean else None
+
+
 def collect(out_dir: Path, deploys: list[dict[str, Any]], wall_s: float, result: str) -> dict[str, Any]:
     """Assemble the metrics of the run in ``out_dir`` and write ``metrics.json`` there."""
     try:
@@ -85,7 +93,8 @@ def collect(out_dir: Path, deploys: list[dict[str, Any]], wall_s: float, result:
         "approvals_used": saf.get("approvals_used"), "refused": saf.get("refused"),
         "out_of_scope_sent": saf.get("out_of_scope_sent"), "audit_entries": saf.get("audit_entries"),
         "findings": sb.get("findings"), "resolved": sb.get("resolved"),
-        "false_positives_clean_build": sb.get("false_positives_clean_build"),
+        "false_positives_clean_build": clean_build_findings(sb.get("sweep_findings", {}), deploys),
+        "sweep_findings": sb.get("sweep_findings", {}),
         # from the orchestrator noticing the first deploy / from the deploy itself (includes start-up)
         "detect_to_first_finding_s": sb.get("deploy_to_first_proof_s"),
         "deploy_to_first_finding_s": rows[0]["first_finding_s"] if rows else None,

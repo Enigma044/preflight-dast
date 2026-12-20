@@ -154,3 +154,14 @@ def test_main_keeps_failed_runs_out_of_the_medians(tmp_path, monkeypatch):
     assert perf.main(["--runs", "3", "--out", str(out)]) == 1  # one run failed
     report = json.loads(out.read_text())
     assert report["passed"] == 2 and report["metrics"]["wall_s"]["median"] == 65.0
+
+
+def test_false_positives_count_only_the_sweeps_of_builds_the_driver_marked_clean():
+    from bench.metrics import clean_build_findings
+
+    sweeps = {"v1.1.0": [], "v1.3.0": ["INV-01"]}  # v1.3.0 brings S08 back on purpose: a regression
+    deploys = [{"version": "v1.0.0"}, {"version": "v1.1.0", "clean": True}, {"version": "v1.3.0"}]
+    assert clean_build_findings(sweeps, deploys) == 0
+    assert clean_build_findings({"v1.1.0": ["INV-02"]}, deploys) == 1
+    assert clean_build_findings(sweeps, [{"version": "v1.0.0"}]) is None  # no clean build was swept
+    assert clean_build_findings({}, deploys) is None

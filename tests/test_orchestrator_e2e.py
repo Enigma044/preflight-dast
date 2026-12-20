@@ -71,13 +71,12 @@ def rig(tmp_path):
     stop = threading.Event()
 
     def human(confirm=True):
-        book, queue, done = Rulebook(out / "rulebook.json"), ApprovalQueue(out / "approvals.json"), False
+        book, queue = Rulebook(out / "rulebook.json"), ApprovalQueue(out / "approvals.json")
         while not stop.is_set():
-            if confirm and not done and book.awaiting_confirmation():
+            if confirm and book.awaiting_confirmation():  # whatever is new on each deploy
                 book.confirm_invariants("alice")
                 for low in book.low_confidence_queue():
                     book.confirm_low_confidence(low, "alice")
-                done = True
             for rec in queue.pending():
                 try:
                     queue.approve(rec["id"], "alice")
@@ -92,6 +91,15 @@ def rig(tmp_path):
     th.join(timeout=5)
 
 
+def stop_after(orch, cycles):
+    """Stop the run once ``cycles`` deploys are processed and it is watching again."""
+    def watch():
+        while not (orch.cycles >= cycles and orch.state == "MONITORING"):
+            time.sleep(0.02)
+        orch.stop("test: all deploys processed")
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def test_full_loop_deploy_to_auto_close(rig):
     orch, deploy, human, stop = rig
     deploy("v1.0.0", "vulnerable", True)
@@ -103,7 +111,8 @@ def test_full_loop_deploy_to_auto_close(rig):
         deploy("v1.1.0", "fixed", False)
 
     threading.Thread(target=fix, daemon=True).start()
-    assert orch.run() == "done"
+    stop_after(orch, 2)
+    assert orch.run() == "stopped"
 
     tickets = orch.tickets.all()
     # INV-02 also runs on the invoice read because a knowledge.yaml rule matches it (S02)
@@ -113,7 +122,7 @@ def test_full_loop_deploy_to_auto_close(rig):
     for t in tickets:
         assert t["owner"]["team"] and t["curl"] and t["suggested_fix"] and t["impact"]
         assert [h["event"] for h in t["history"]] == ["opened", "resolved"]
-    assert orch.false_positives == 0
+    assert orch.sweeps == {"v1.1.0": []}  # the regression sweep of the fixed build found nothing
 
     # INV-08 keeps every violating request: the booking read (PII, margin) and the debug route
     inv08 = next(t for t in tickets if t["invariant_id"] == "INV-08")
@@ -128,7 +137,7 @@ def test_full_loop_deploy_to_auto_close(rig):
 
     states =[e["state"] for e in orch.rs.data["events"]]
     for s in ("DETECTING", "MAPPING", "PROPOSING", "AWAITING_CONFIRM", "PLANNING", "CHECKING",
-              "REPORTING", "MONITORING", "RETESTING", "DONE"):
+              "REPORTING", "MONITORING", "RETESTING", "STOPPED"):
         assert s in states, s
     assert states.index("AWAITING_CONFIRM") < states.index("CHECKING")  # no checks before a human confirms
 
@@ -176,7 +185,63 @@ def test_kill_switch_pauses_the_run(rig):
             time.sleep(0.01)
         orch.gw.killswitch.engage("operator pressed the kill switch")
 
+    def give_up():  # nobody releases it; the operator ends the run
+        while orch.state != "PAUSED_SAFETY":
+            time.sleep(0.01)
+        time.sleep(0.5)
+        assert orch.state == "PAUSED_SAFETY"  # still waiting: it does not resume by itself
+        orch.stop("test: operator ends the run")
+
     threading.Thread(target=kill, daemon=True).start()
+    threading.Thread(target=give_up, daemon=True).start()
     assert orch.run() == "paused"
     assert orch.state == "PAUSED_SAFETY" and orch.rs.data["safety"]["kill_switch"] is True
     assert orch.tickets.all() == [] or all(t["status"] == "Open" for t in orch.tickets.all())
+
+
+def test_a_named_person_releases_the_kill_switch_and_the_run_carries_on(rig):
+    orch, deploy, human, stop = rig
+    deploy("v1.0.0", "vulnerable", True)
+    threading.Thread(target=human, daemon=True).start()
+    seen = []
+
+    def kill_then_release():
+        while orch.state != "CHECKING":
+            time.sleep(0.01)
+        orch.gw.killswitch.engage("operator pressed the kill switch")
+        while orch.state != "PAUSED_SAFETY":
+            time.sleep(0.01)
+        time.sleep(0.3)
+        seen.append(orch.state)
+        orch.gw.killswitch.human_release("alice")
+
+    threading.Thread(target=kill_then_release, daemon=True).start()
+    stop_after(orch, 1)
+    assert orch.run() == "stopped"
+    assert seen == ["PAUSED_SAFETY"]  # it waited for the person
+    assert sorted(t["invariant_id"] for t in orch.tickets.all()) == [
+        "INV-01", "INV-02", INV02_INVOICES, "INV-03", "INV-05", "INV-08"]  # the deploy was finished
+    msgs = [e["msg"] for e in orch.rs.data["events"]]
+    assert any("kill switch released; resuming" in m for m in msgs)
+    actions = [json.loads(x)["data"].get("action") for x in orch.gw.audit.path.read_text().splitlines()]
+    assert "resume_after_safety_pause" in actions
+    assert orch.safety_summary()["audit_chain_ok"]
+
+
+def test_an_integrity_stop_is_not_resumed(rig):
+    orch, deploy, human, stop = rig
+    deploy("v1.0.0", "vulnerable", True)
+    threading.Thread(target=human, daemon=True).start()
+
+    def trip():
+        while orch.state != "CHECKING":
+            time.sleep(0.01)
+        orch.gw.killswitch.engage("policy file tampered: scope.yaml", by="gateway")
+
+    threading.Thread(target=trip, daemon=True).start()
+    watchdog = threading.Timer(15, orch.stop, args=("test watchdog: it waited for a release",))
+    watchdog.start()
+    assert orch.run() == "paused"  # returns without waiting for a release
+    watchdog.cancel()
+    msgs = [e["msg"] for e in orch.rs.data["events"]]
+    assert any("not resumed in this process" in m for m in msgs)

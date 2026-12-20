@@ -49,7 +49,11 @@ class TicketStore:
     def file(self, tri: Triaged, plan: CheckPlan, version: str, seconds_to_proof: float) -> dict:
         """Create a ticket, or record a repeat sighting on the existing one (dedupe)."""
         if existing := self.find_by_key(tri.dedupe_key):
-            self.add_history(existing["id"], "seen again", f"re-detected on {version}")
+            if existing["status"] == "Resolved":  # it was fixed and is back: a regression
+                self.add_history(existing["id"], "reopened", f"violated again on {version} after it was "
+                                 "resolved: a regression", status="Reopened")
+            else:
+                self.add_history(existing["id"], "seen again", f"re-detected on {version}")
             return self.get(existing["id"])
         f = tri.finding
         fixes = yaml.safe_load(FIXES.read_text(encoding="utf-8"))

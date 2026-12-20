@@ -1,6 +1,10 @@
 """The orchestrator acts on a deploy only when the snapshot it saw is consistent."""
 
+import threading
+import time
 from types import SimpleNamespace
+
+import pytest
 
 from preflight.orchestrator import machine
 from preflight.orchestrator.machine import Orchestrator
@@ -21,7 +25,7 @@ def _waiter(polls):
 
     killswitch = SimpleNamespace(check=lambda: None)
     orch = SimpleNamespace(snapshot=OLD, client=None, gw=SimpleNamespace(killswitch=killswitch),
-                           cfg=SimpleNamespace(monitor_timeout_s=5, poll_s=0))
+                           cfg=SimpleNamespace(monitor_timeout_s=5, poll_s=0), _stop=threading.Event())
     return orch, poll, calls
 
 
@@ -39,8 +43,24 @@ def test_a_stable_change_is_accepted_after_one_confirming_poll(monkeypatch):
     assert len(calls) == 3
 
 
-def test_no_change_times_out(monkeypatch):
+def test_no_change_times_out_when_a_limit_is_set(monkeypatch):
     orch, _, _ = _waiter([])
     orch.cfg.monitor_timeout_s = 0.05
     monkeypatch.setattr(machine.watcher, "poll", lambda client: OLD)
+    with pytest.raises(TimeoutError, match="no new deploy within"):
+        Orchestrator._wait_for_deploy(orch)
+
+
+def test_with_no_limit_it_watches_until_stopped(monkeypatch):
+    orch, _, _ = _waiter([])
+    orch.cfg.monitor_timeout_s, orch.cfg.poll_s = 0, 0.01
+    t0 = time.monotonic()
+
+    def poll(client):  # watchdog: fail instead of hanging if stop() were ignored
+        assert time.monotonic() - t0 < 5, "still watching 5 s after stop()"
+        return OLD
+
+    monkeypatch.setattr(machine.watcher, "poll", poll)
+    threading.Timer(0.3, orch._stop.set).start()
     assert Orchestrator._wait_for_deploy(orch) is None
+    assert time.monotonic() - t0 >= 0.25  # it kept watching until stop, not a timeout

@@ -28,7 +28,7 @@ class Config:
     approval_wait_s: float = 300.0
     confirm_wait_s: float = 300.0
     poll_s: float = 1.0
-    monitor_timeout_s: float = 300.0
+    monitor_timeout_s: float = 0.0  # stop when no deploy comes for this long; 0 = keep watching
     post_fix_sweep: bool = True
     routes: Path | None = None  # optional router dump the deploy publishes
     service_inventory: Path | None = None  # optional synthetic DNS / certificate / service fixture
@@ -67,7 +67,7 @@ class _File(_Strict):
     approval_wait_seconds: float = Field(300, gt=0)
     confirm_wait_seconds: float = Field(300, gt=0)
     poll_seconds: float = Field(1, gt=0)
-    monitor_timeout_seconds: float = Field(300, gt=0)
+    monitor_timeout_seconds: float = Field(0, ge=0)  # 0: watch until stopped
     post_fix_sweep: bool = True
 
 
