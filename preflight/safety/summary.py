@@ -16,11 +16,16 @@ if TYPE_CHECKING:
     from .gateway import Gateway
 
 
+_CLICKS = {"approve": "single", "deny": "single", "approve_plan": "plan", "deny_plan": "plan"}
+
+
 class SafetyCounters:
     def __init__(self, gateway: Gateway):
         self.gw = gateway
         self._reader = ChainReader(gateway.audit.path)
         self.approvals_used = 0
+        self.plan_used = 0  # reserved requests sent under a plan approval
+        self.clicks = {"single": 0, "plan": 0}  # human approve/deny decisions on reserved actions
         self.out_of_scope = 0
 
     @property
@@ -38,6 +43,10 @@ class SafetyCounters:
                     self.out_of_scope += 1
             elif e["event"] == "approval_used":
                 self.approvals_used += 1
+            elif e["event"] == "plan_approval_used":
+                self.plan_used += 1
+            elif e["event"] == "human_decision" and data.get("action") in _CLICKS:
+                self.clicks[_CLICKS[data["action"]]] += 1
         r = self._reader
         at_head = GENESIS if seq == 0 else r.hash_at.get(seq)
         r.hash_at = {seq: at_head} if at_head else {}
@@ -45,6 +54,11 @@ class SafetyCounters:
         stats = self.gw.stats
         return {"requests_sent": stats["sent"], "refused": stats["refused"],
                 "held_for_approval": stats["held"], "approvals_used": self.approvals_used,
+                "plan_approvals_used": self.plan_used,
+                # one click per reserved request is what every reserved request sent used to cost
+                "reserved_sent": self.approvals_used + self.plan_used,
+                "approval_clicks": self.clicks["single"] + self.clicks["plan"],
+                "plan_approval_clicks": self.clicks["plan"], "single_approval_clicks": self.clicks["single"],
                 "out_of_scope_sent": self.out_of_scope,
                 "audit_entries": r.entries, "audit_chain_ok": chain_ok,
                 "kill_switch": self.gw.killswitch.is_engaged()}

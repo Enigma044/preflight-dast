@@ -17,11 +17,13 @@ Everything the agent sends passes `Gateway.send` in `preflight/safety/gateway.py
    and body.
 6. Idempotency key, if given: a key is transmitted at most once. See below.
 7. Reserved actions (payment, cancellation, refund, role change, supplier callback): held until a human
-   approves that exact request. Matched on the decoded path, so `/%70ay` is held like `/pay`.
+   approves that exact request, or a plan approval a human granted covers it (see "Plan approvals").
+   Matched on the decoded path, so `/%70ay` is held like `/pay`.
 8. Concurrency slot, token bucket (default 5 rps, burst 10; waits above `max_wait_seconds` are refused)
    and health backoff (exponential on p90 latency or 5xx rate; 4xx never counts, because security tests
    expect them). All waits are sliced, so a kill during a wait stops the send.
-9. Kill switch and policy hashes again, then the DNS check, then the approval is spent.
+9. Kill switch and policy hashes again, then the DNS check, then the approval is spent (or one unit of the
+   plan approval's budget, under the same file lock every process uses).
 10. Kill switch a last time, immediately before the bytes leave.
 11. Send: no redirects, no proxies, no stored cookies, response capped in size and total time. The kill
     switch also aborts a response that is still arriving.
@@ -61,7 +63,7 @@ memory for one run.
 |---|---|
 | `test_egress_guard.py` | any file in `preflight/` except `gateway.py` imports an HTTP, socket, process or LLM SDK library, starts a process, uses `eval`, `exec` or a dynamic import, or reaches around `send` into the gateway's internals or policy; or if the gateway sends from more than one place |
 | `test_seed_isolation.py` | `preflight/` imports `seeds`, `target`, `bench`, `blind`, `demo` or `tests`, or code or policy names a path into the ground truth |
-| `test_no_auto_approve.py` | agent code uses `approve`, `deny`, `human_release`, `confirm_invariants`, `confirm_low_confidence` or `reject_invariant` (only `approval.py`, `killswitch.py`, `rulebook.py` and `ui/` may), an auto-approve switch appears, or a UI decision does not take a person's name |
+| `test_no_auto_approve.py` | agent code uses `approve`, `deny`, `human_release`, `confirm_invariants`, `confirm_low_confidence` or `reject_invariant` (only `approval.py`, `killswitch.py`, `rulebook.py` and `ui/` may), an auto-approve switch appears, a UI decision does not take a person's name, agent code writes a human decision or a plan approval event to the audit chain or names an approval file, or a plan approval can be widened (another persona, a bigger budget, a longer life, an edited binding) |
 | `test_ceiling.py` | the ceiling values change, or a config can widen them |
 
 Consequence of the strict egress rule: URL parsing helpers (`urllib.parse`) are also gateway-only.
@@ -70,8 +72,9 @@ Other modules that need URL parts should get them from the gateway or use plain 
 ## Human operations
 
 ```
-python -m preflight.safety.approval list
-python -m preflight.safety.approval approve apr-xxxx --by <your name>
+python -m preflight.safety.approval list                              # plan approvals and single requests
+python -m preflight.safety.approval approve apr-xxxx --by <your name>  # one reserved request
+python -m preflight.safety.approval approve pln-xxxx --by <your name>  # one check plan
 python -m preflight.safety.killswitch engage | release --by <your name> | status
 ```
 
@@ -90,9 +93,8 @@ the approval is used.
   `reserved_actions.yaml` before a run removes that approval. `test_no_auto_approve.py` checks the shipped file.
 - Someone who can rewrite both `audit.jsonl` and `audit.jsonl.head` while no run is active can forge the
   log. Detecting that needs a signing key or a remote copy.
-- Denials are logged when the agent is waiting for them. Invariant confirmations and kill switch releases
-  are not in the audit chain yet.
-- PII such as passport numbers is not masked yet; only credentials are.
+- A plan approval binds personas by the actor name the client declares for each request (the persona whose
+  credential it sends), not by inspecting the credential.
 
 ## Redaction
 
@@ -116,3 +118,48 @@ before sending, so parallel callers cannot share it and a rate-limited request d
 approval stays used even if an old `approvals.json` is put back: the gateway compares it with the audit
 chain and engages the kill switch. A consumed approval is never re-offered for an identical request (this was
 a real bug found by the double-refund check).
+
+Each approval card (control room and `approval list`) shows what is approved: method, path, persona, the
+redacted body, the amount and the check label, besides the rule.
+
+## Plan approvals
+
+With `plan_approvals: true` in the run config (the demo sets it), a person approves one check plan once
+instead of each of its reserved requests. Before a check runs, the agent asks for a plan approval and waits
+for the decision; a denial or no decision in time makes the check inconclusive and nothing of it is sent.
+
+The binding is fixed when the gateway files the request and shown on the card:
+
+- the plan id: the invariant instance (`INV-01`, `INV-02@GET /api/v1/invoices/{invoice_id}`) and the deploy
+  version;
+- the method + path templates the plan may send, each tied to the reserved rule it hits. The gateway takes
+  the rule from `reserved_actions.yaml`; a template that hits no rule is dropped;
+- the personas;
+- a request budget, at most 12 (`PLAN_APPROVAL_MAX_BUDGET` in `ceiling.py`);
+- a lifetime, at most 15 minutes from the grant (`PLAN_APPROVAL_MAX_TTL_S`), even if
+  `approval_ttl_seconds` is longer.
+
+The agent's request is derived from the check registry (`replays`, `target_sends`, variations), the recorded
+journey of the step under test and the account config (`execution/plan_scope.py`), never from LLM output or
+target responses. The gateway covers a reserved request only when the plan approval is granted, the request
+names the same plan, has no query string, its method and path match an approved template exactly (each
+`{param}` is one path segment), its rule is that template's rule, its persona is approved, budget is left and
+the lifetime has not run out. Anything else is held for a single-request approval, and the `held` entry says
+why the plan did not cover it.
+
+What makes the binding hold:
+
+- `approve` and `deny` take an id and a name, never a binding. Asking for more files a new request that a
+  person has to decide; the granted one does not change.
+- The gateway puts every request on the chain (`plan_approval_requested`, with the binding's SHA-256) and
+  accepts a plan approval only with a `human_decision` `approve_plan` entry for the same id and digest. The
+  lifetime runs from that entry. A status flipped on disk, a forged record, a later decision time or a
+  refilled budget in `plan_approvals.json` change nothing; an edited binding engages the kill switch.
+- Every use is a `plan_approval_used` entry (approval id, template, rule, persona, used/budget) written
+  before the request. The budget counts both the file (spent under its lock, so processes sharing it never
+  overspend) and the chain (so an old file cannot refill it).
+- When its check ends, the agent closes the plan approval (`plan_approval_closed`). Closing only narrows.
+
+`audit timeline` and `audit replay --dry-run` show the request, the grant or denial, each use and the close.
+The demo prints the approval clicks before (one per reserved request sent) and after (plan approvals plus
+single approvals).

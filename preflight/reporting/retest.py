@@ -6,6 +6,7 @@ from preflight.discovery.invariant_schema import CheckPlan
 from preflight.execution.checks import REGISTRY
 from preflight.execution.client import Inconclusive
 from preflight.execution.oracle import CheckContext
+from preflight.execution.plan_scope import plan_approval
 from preflight.execution.verifier import error_reason
 from preflight.safety.killswitch import KillSwitchEngaged
 
@@ -17,7 +18,8 @@ def retest_ticket(ctx: CheckContext, store: TicketStore, ticket_id: str, version
     Only "resolved" closes a ticket: an error or an inconclusive retest leaves it open."""
     plan = CheckPlan.model_validate(store.get(ticket_id)["plan"])
     try:
-        res = REGISTRY[plan.check](ctx, plan, True)
+        with plan_approval(ctx, plan, trials=1):
+            res = REGISTRY[plan.check](ctx, plan, True)
     except Inconclusive as exc:
         store.add_history(ticket_id, "retest inconclusive", f"{version}: {exc}")
         return "inconclusive"

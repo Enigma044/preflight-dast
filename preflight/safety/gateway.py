@@ -9,9 +9,11 @@ Every request an agent wants to make goes through ``Gateway.send``. In order, it
 4. checks headers and the size of URL, headers and body;
 5. answers from memory if this idempotency key was already used for the same request;
 6. holds reserved actions (pay / cancel / refund / role change / supplier callbacks) until a
-   human has approved that exact request;
+   human has approved that exact request, or a plan approval a human granted covers it (same plan, an
+   approved rule + method + path template, an approved persona, budget left, not expired);
 7. waits for a free slot, a rate-limit token and any health backoff, watching the kill switch;
-8. re-checks the kill switch and policy files, pins the host to a checked IP address and spends the approval;
+8. re-checks the kill switch and policy files, pins the host to a checked IP address and spends the approval
+   (or one unit of the plan approval's budget);
 9. checks the kill switch a last time and sends (no redirects, no proxies, no shared cookies, capped size
    and time). Request and response go to the hash-chained audit log, secrets redacted.
 
@@ -44,8 +46,17 @@ from urllib.parse import quote, unquote_to_bytes, urlsplit
 import httpx
 
 from . import ceiling
-from .approval import STATE_CHANGING, ApprovalQueue, ReservedActions
-from .audit import AuditLog
+from .approval import (
+    STATE_CHANGING,
+    ApprovalQueue,
+    PlanApprovals,
+    PlanUse,
+    ReservedActions,
+    amount_of,
+    binding_digest,
+    template_regex,
+)
+from .audit import AuditLog, ChainReader
 from .errors import (
     ApprovalRequired,
     DuplicateRequest,
@@ -58,7 +69,15 @@ from .errors import (
 )
 from .killswitch import KillSwitch, KillSwitchEngaged
 from .limits import Channel, Limits, PolicyIntegrity, yaml_map
-from .redaction import is_sensitive_key, learn, learn_json, redact_headers, redact_text, redact_url
+from .redaction import (
+    is_sensitive_key,
+    learn,
+    learn_json,
+    redact_headers,
+    redact_json,
+    redact_text,
+    redact_url,
+)
 
 SAFETY_DIR = Path(__file__).resolve().parent
 _PKG = SAFETY_DIR.parent
@@ -351,9 +370,13 @@ class Gateway:
             self.audit.append("policy_refused", detail=str(exc))
             raise
         self.approvals = ApprovalQueue(out / "approvals.json", self.reserved.ttl_s, wall_clock, self.audit)
-        # Read from the audit chain, so putting back an old approvals.json does not revive a used approval.
-        self._spent = {e["data"].get("approval_id") for e in AuditLog.iter_entries(self.audit.path)
-                       if e["event"] == "approval_used"}
+        self.plan_approvals = PlanApprovals(out / "plan_approvals.json", wall_clock, self.audit)
+        # Read from the audit chain, so putting back an old approvals.json or plan_approvals.json does not
+        # revive a used approval or refill a budget, and a plan approval counts only with its grant on it.
+        self._chain, self._chain_lock = ChainReader(self.audit.path), threading.Lock()
+        self._spent: set[str] = set()
+        self._plans: dict[str, dict[str, Any]] = {}  # plan approval id -> what the chain says about it
+        self._sync_chain()
         self._channels = {"target": Channel(self.limits, clock), "llm": Channel(llm_limits, clock)}
         self._keys: dict[str, _Attempt] = {}
         self._keys_lock = threading.Lock()
@@ -415,12 +438,18 @@ class Gateway:
         approval_id: str | None = None,
         channel: str = "target",
         idempotency_key: str | None = None,
+        plan: str | None = None,
+        plan_approval_id: str | None = None,
     ) -> GatewayResponse:
         """Send one request. A refusal raises a GatewayError or KillSwitchEngaged and sends nothing.
 
         ``idempotency_key`` makes a retry safe: a key is transmitted at most once. Repeating the same
         request returns the first response; a different request under the same key is refused. The key is
         never put on the wire, so it cannot change how the target behaves under test.
+
+        ``plan`` names the check plan this request belongs to and ``plan_approval_id`` the plan approval it
+        asks to be covered by. Both only ever let a reserved request through when a person granted that plan
+        approval and the request is inside its binding; otherwise it is held as usual.
         """
         method = method.upper()
         rid = f"req-{next(self._ids):06d}"
@@ -428,6 +457,8 @@ class Gateway:
                "url": redact_url(str(url)[:2048]), "channel": channel}
         if idempotency_key is not None:
             ctx["idempotency_key"] = str(idempotency_key)[:128]
+        if plan:
+            ctx["plan"] = str(plan)[:200]
 
         self._guard_kill(ctx)
         self._guard_integrity(ctx)
@@ -446,7 +477,8 @@ class Gateway:
 
         if idempotency_key is not None and (earlier := self._replay(idempotency_key, fp, ctx)):
             return earlier
-        rule = self._guard_approval(dest, fp, approval_id, ctx) if channel == "target" else None
+        rule, via, card = (self._guard_approval(dest, fp, body, approval_id, plan_approval_id, ctx)
+                           if channel == "target" else (None, "", {}))
 
         with self._slot(ch, ctx):
             self._pace(ch, ctx)
@@ -454,8 +486,10 @@ class Gateway:
             self._guard_integrity(ctx)  # the wait may have been long
             address = self._resolve(dest, ctx)
             with self._own_key(idempotency_key, fp, ctx) as attempt:
-                if rule is not None:
-                    self._spend_approval(approval_id, rule, fp, ctx)
+                if rule is not None and via == "plan":
+                    self._spend_plan(str(plan_approval_id), rule, dest, fp, ctx, card)
+                elif rule is not None:
+                    self._spend_approval(approval_id, rule, fp, ctx, card)
                 self._guard_kill(ctx)  # last check, immediately before the bytes leave
                 return self._transmit(ch, dest, address, hdrs, body, ctx, attempt)
 
@@ -534,33 +568,176 @@ class Gateway:
             learn_json(json.loads(body))
 
     # -- approvals ------------------------------------------------------------------------
-    def _guard_approval(self, dest: Destination, fp: str, approval_id: str | None, ctx: dict) -> str | None:
-        """Return the matching rule if a human approved this request, None if no rule applies. Else hold."""
+    def _guard_approval(self, dest: Destination, fp: str, body: bytes, approval_id: str | None,
+                        plan_approval_id: str | None, ctx: dict) -> tuple[str | None, str, dict]:
+        """(rule, "single" | "plan", card) if a human approved this request or a granted plan approval covers
+        it, (None, "", {}) if no rule applies. Else hold it for a single-request approval."""
         rule = self.reserved.match(dest.method, dest.path)
         if rule is None:
-            return None
+            return None, "", {}
+        card = self._card(dest, body, ctx)
         if approval_id:
             spent = approval_id in self._spent  # read before the file, which is updated first
             if self.approvals.is_approved(approval_id, fp):
                 if spent:
                     self._trip(f"approval queue tampered: {approval_id} was already used", ctx)
-                return rule
-        self._hold(rule, fp, ctx)
+                return rule, "single", card
+        outside = ""
+        if plan_approval_id:
+            outside = self._plan_refusal(plan_approval_id, rule, dest, ctx)
+            if not outside:
+                return rule, "plan", card
+        self._hold(rule, fp, ctx, card, plan_approval_id, outside)
 
-    def _hold(self, rule: str, fp: str, ctx: dict) -> NoReturn:
-        rec = self.approvals.request(rule, ctx["method"], ctx["url"], fp, ctx["actor"], ctx["purpose"])
+    def _hold(self, rule: str, fp: str, ctx: dict, card: dict, plan_approval_id: str | None = None,
+              outside: str = "") -> NoReturn:
+        rec = self.approvals.request(rule, ctx["method"], ctx["url"], fp, ctx["actor"], ctx["purpose"], card)
         self.stats["held"] += 1
-        self.audit.append("held", approval_id=rec["id"], rule=rule, status=rec["status"], **ctx)
+        extra = {"plan_approval_id": plan_approval_id, "outside_plan": outside} if plan_approval_id else {}
+        self.audit.append("held", approval_id=rec["id"], rule=rule, status=rec["status"], **extra, **ctx)
         raise ApprovalRequired(rec["id"], rule)
 
-    def _spend_approval(self, approval_id: str | None, rule: str, fp: str, ctx: dict) -> None:
+    def _spend_approval(self, approval_id: str | None, rule: str, fp: str, ctx: dict, card: dict) -> None:
         """Spend it only now, so a request refused while waiting does not waste a human decision."""
         rec = self.approvals.claim(approval_id, fp) if approval_id else None
         if rec is None:  # it expired while waiting, or another caller used it first
-            self._hold(rule, fp, ctx)
+            self._hold(rule, fp, ctx, card)
         self._spent.add(approval_id)
         self.audit.append("approval_used", approval_id=approval_id, rule=rule, approved_by=rec["decided_by"],
                           approved_at=rec["decided"], fingerprint=fp, **ctx)
+
+    @staticmethod
+    def _card(dest: Destination, body: bytes, ctx: dict) -> dict[str, Any]:
+        """What the person deciding sees besides method and URL: persona, path, redacted body, amount."""
+        try:
+            data = json.loads(body) if body else None
+        except ValueError:
+            data = None
+        if data is not None:
+            shown = json.dumps(redact_json(data))[:300]
+        else:
+            shown = redact_text(body.decode("utf-8", errors="replace"), 300) if body else ""
+        return {"persona": ctx["actor"], "path": redact_url(dest.path), "body": shown,
+                "amount": amount_of(data)}
+
+    # -- plan approvals -------------------------------------------------------------------
+    def request_plan_approval(self, *, plan: str, version: str, check: str, label: str,
+                              endpoints: Iterable[Mapping[str, Any]], personas: Iterable[str], budget: int,
+                              variations: Iterable[str] = (), actor: str = "agent") -> dict | None:
+        """Ask a person to approve the reserved requests of one check plan at once. Agent code may call this;
+        only a person grants it (``PlanApprovals.approve`` from the control room or the approval CLI).
+
+        The rule of each endpoint comes from reserved_actions.yaml, never from the caller; an endpoint that
+        hits no rule is dropped. The budget is capped at ``PLAN_APPROVAL_MAX_BUDGET`` and the lifetime at
+        ``PLAN_APPROVAL_MAX_TTL_S`` (and at approval_ttl_seconds). Returns the record (pending, or the live
+        one with the same binding), or None when nothing in the plan needs an approval.
+        """
+        eps: dict[tuple[str, str], dict[str, Any]] = {}
+        for e in endpoints:
+            method, template = str(e["method"]).upper(), str(e["template"])
+            if (method not in ceiling.TARGET.methods or not template.startswith("/")
+                    or not template.isprintable() or any(c in template for c in "?# ")):
+                raise ValueError(f"not a method and path template: {method} {template}"[:200])
+            rule = self.reserved.match(method, template)
+            if rule is not None and (method, template) not in eps:
+                eps[(method, template)] = {"method": method, "template": template, "rule": rule,
+                                           "example_body": redact_json(e.get("example_body")),
+                                           "amount": amount_of(e.get("example_body"))}
+        if not eps:
+            return None
+        binding = {
+            "plan": str(plan)[:200], "version": str(version)[:80], "check": str(check)[:80],
+            "label": str(label)[:300], "endpoints": [eps[k] for k in sorted(eps)],
+            "rules": sorted({e["rule"] for e in eps.values()}),
+            "personas": sorted({str(p)[:120] for p in personas if p})[:20],
+            "budget": max(1, min(int(budget), ceiling.PLAN_APPROVAL_MAX_BUDGET)),
+            "ttl_s": min(self.reserved.ttl_s, ceiling.PLAN_APPROVAL_MAX_TTL_S),
+            "variations": [str(v)[:200] for v in variations][:8],
+        }
+        rec = self.plan_approvals.request(binding, actor)
+        if self._plan_facts(rec["id"]) is None:  # new: put the binding on the chain before anyone decides
+            self.audit.append("plan_approval_requested", approval_id=rec["id"], actor=actor,
+                              binding_sha256=rec["binding_sha256"], **binding)
+            self._sync_chain()
+        return rec
+
+    def close_plan_approval(self, approval_id: str, reason: str = "") -> None:
+        """End a plan approval early (its check is done). Only ever narrows: it is never usable again."""
+        facts = self._plan_facts(approval_id)
+        if facts is None or facts["closed"]:
+            return
+        rec = self.plan_approvals.close(approval_id)
+        self.audit.append("plan_approval_closed", approval_id=approval_id, plan=facts["plan"],
+                          used=max(facts["used"], (rec or {}).get("used", 0)), budget=facts["budget"],
+                          reason=reason[:200])
+        self._sync_chain()
+
+    def _sync_chain(self) -> None:
+        """Read what other writers (the control room, the CLI) appended since the last look."""
+        with self._chain_lock:
+            for e in self._chain.follow():
+                d, event = e["data"], e["event"]
+                pid = d.get("approval_id")
+                if event == "approval_used":
+                    self._spent.add(pid)
+                elif event == "plan_approval_requested":
+                    self._plans.setdefault(pid, {"sha": d.get("binding_sha256"), "plan": d.get("plan"),
+                                                 "budget": d.get("budget"), "granted_at": None, "by": None,
+                                                 "used": 0, "closed": False})
+                elif (facts := self._plans.get(pid)) is None:
+                    continue
+                elif (event == "human_decision" and d.get("action") == "approve_plan"
+                      and d.get("binding_sha256") == facts["sha"] and facts["granted_at"] is None):
+                    facts.update(granted_at=e["ts"], by=d.get("by"))
+                elif event == "plan_approval_used":
+                    facts["used"] += 1
+                elif event == "plan_approval_closed":
+                    facts["closed"] = True
+
+    def _plan_facts(self, approval_id: str) -> dict[str, Any] | None:
+        self._sync_chain()
+        with self._chain_lock:
+            facts = self._plans.get(approval_id)
+            return dict(facts) if facts else None
+
+    def _plan_use(self, rule: str, dest: Destination, ctx: dict) -> PlanUse:
+        return PlanUse(ctx.get("plan", ""), rule, dest.method, dest.path, ctx["actor"], "?" in dest.target)
+
+    def _plan_refusal(self, approval_id: str, rule: str, dest: Destination, ctx: dict) -> str:
+        """Why this plan approval does not cover the request ("" when it does)."""
+        facts = self._plan_facts(approval_id)
+        if facts is None:
+            return "no such plan approval was requested through the gateway"
+        if facts["closed"]:
+            return "plan approval was closed"
+        if isinstance(facts["budget"], int) and facts["used"] >= facts["budget"]:
+            return f"plan approval budget of {facts['budget']} reserved requests is spent"
+        rec = self.plan_approvals.get(approval_id)
+        if rec is None:
+            return "plan approval is spent, closed or expired"
+        if rec.get("binding_sha256") != facts["sha"] or binding_digest(rec["binding"]) != facts["sha"]:
+            self._trip(f"plan approval tampered: the binding of {approval_id} changed after it was requested",
+                       ctx)
+        return self.plan_approvals.refusal(rec, self._plan_use(rule, dest, ctx), facts["granted_at"],
+                                           facts["used"])
+
+    def _spend_plan(self, approval_id: str, rule: str, dest: Destination, fp: str, ctx: dict,
+                    card: dict) -> None:
+        """Spend one unit of the budget now, in one locked step; if that fails, hold the request."""
+        facts = self._plan_facts(approval_id) or {}
+        use = self._plan_use(rule, dest, ctx)
+        rec = (self.plan_approvals.use(approval_id, use, facts.get("granted_at"), facts.get("used", 0),
+                                       facts.get("sha")) if facts and not facts["closed"] else None)
+        if rec is None:  # spent by another caller, expired or closed while this request waited
+            self._hold(rule, fp, ctx, card, approval_id, "plan approval could not be spent")
+        b = rec["binding"]
+        template = next(e["template"] for e in b["endpoints"] if e["method"] == dest.method
+                        and e["rule"] == rule and template_regex(e["template"]).fullmatch(dest.path))
+        self.audit.append("plan_approval_used", approval_id=approval_id, rule=rule, template=template,
+                          persona=ctx["actor"], used=rec["used"], budget=b["budget"],
+                          left=b["budget"] - rec["used"], approved_by=rec["decided_by"],
+                          approved_at=facts["granted_at"], fingerprint=fp, **ctx)
+        self._sync_chain()
 
     # -- idempotency ----------------------------------------------------------------------
     def _replay(self, key: str, fp: str, ctx: dict) -> GatewayResponse | None:

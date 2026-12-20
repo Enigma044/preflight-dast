@@ -49,7 +49,8 @@ class Orchestrator:
     def __init__(self, cfg: Config, gateway: Gateway, llm: LLMClient):
         self.cfg, self.gw, self.llm = cfg, gateway, llm
         self.rs = RunState(cfg.out_dir / "state.json")
-        self.client = ApiClient(gateway, cfg.base_url, cfg.approval_wait_s, on_wait=self._on_wait)
+        self.client = ApiClient(gateway, cfg.base_url, cfg.approval_wait_s, on_wait=self._on_wait,
+                                plan_approvals=cfg.plan_approvals)
         self.rulebook = Rulebook(cfg.out_dir / "rulebook.json")
         self.tickets = TicketStore(cfg.out_dir)
         self.knowledge = KnowledgeKeeper(cfg, self.client)
@@ -210,7 +211,8 @@ class Orchestrator:
     def _context(self) -> CheckContext:
         assert self.recon is not None
         return CheckContext(self.client, Flow(self.client, load_steps(self.cfg.har)),
-                            self.cfg.accounts, self.recon.amap.to_dict())
+                            self.cfg.accounts, self.recon.amap.to_dict(),
+                            version=self.snapshot.version if self.snapshot else "")
 
     def _cycle(self, snap: watcher.Snapshot) -> None:
         """One deploy: map and diff, propose, confirm, then test in priority order:

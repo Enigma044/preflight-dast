@@ -15,6 +15,10 @@ step is required, which roles are allowed). The rule-based proposer never guesse
 such a check on a new endpoint is left for a person or the LLM to propose with those parameters.
 ``tests/test_check_registry.py`` fails the build if a catalogued invariant has no check or a check
 cannot be reached from the planner.
+
+``replays`` and ``target_sends`` say how often one verification (a trial with the control, then a trial
+without it) replays the recorded journey up to the step under test and sends that step. The plan approval
+budget is derived from them (``plan_scope.py``), never from the LLM or the target.
 """
 
 from __future__ import annotations
@@ -61,6 +65,8 @@ class CheckSpec:
     risk: str  # read | state_change | money
     needs_human: tuple[str, ...]
     run: CheckFn
+    replays: tuple[int, int] = (0, 0)  # journey replays: (trial with the control, trial without it)
+    target_sends: tuple[int, int] = (2, 1)  # requests to the endpoint under test, per trial
 
 
 _SPECS = [
@@ -70,7 +76,8 @@ _SPECS = [
         "a refund equal to the amount paid succeeds",
         {"CHK-01.v1": "refund twice the amount paid"},
         "the larger refund is accepted", ("control request", "violating request", "money delta"),
-        "money", (), inv01_refund_bound),
+        "money", (), inv01_refund_bound,
+        replays=(2, 1), target_sends=(2, 1)),
     CheckSpec(
         "CHK-02", "tenant_isolation_read", "access_control", ("INV-02",), frozenset({"GET"}),
         ("a path parameter", "responses carry tenant_id", "two tenants with an admin each"),
@@ -92,21 +99,24 @@ _SPECS = [
         "paying the quoted amount succeeds and charges the quote",
         {"CHK-04.v1": "send half the quoted amount"},
         "the request is accepted and charges less than the quote",
-        ("control request", "violating request", "money delta"), "money", (), inv04_price_integrity),
+        ("control request", "violating request", "money delta"), "money", (), inv04_price_integrity,
+        replays=(2, 1), target_sends=(2, 1)),
     CheckSpec(
         "CHK-05", "no_double_refund", "business_logic", ("INV-05",), frozenset({"POST"}),
         ("a recorded journey reaches this step", "the request body has a numeric amount"),
         "the first refund succeeds",
         {"CHK-05.v1": "send the same refund again"},
         "the second refund is accepted", ("first refund", "repeated refund", "money delta"),
-        "money", (), inv05_no_double_refund),
+        "money", (), inv05_no_double_refund,
+        replays=(1, 1), target_sends=(2, 2)),
     CheckSpec(
         "CHK-06", "valid_transitions", "business_logic", ("INV-06",), frozenset({"POST"}),
         ("a recorded journey reaches this step", "the prerequisite steps to skip are named"),
         "the step succeeds after its prerequisites",
         {"CHK-06.v1": "run the step with the named prerequisite steps skipped"},
         "the step is accepted without its prerequisites", ("control request", "violating request"),
-        "money", ("related_endpoints",), inv06_valid_transitions),
+        "money", ("related_endpoints",), inv06_valid_transitions,
+        replays=(2, 1), target_sends=(2, 1)),
     CheckSpec(
         "CHK-07", "ownership_modify", "access_control", ("INV-07",),
         frozenset({"POST", "PUT", "PATCH", "DELETE"}),
@@ -114,7 +124,8 @@ _SPECS = [
         "the owning agency performs the change",
         {"CHK-07.v1": "an agent of another agency sends the same change"},
         "the other agency's request is accepted", ("control request", "violating request"),
-        "state_change", (), inv07_ownership_modify),
+        "state_change", (), inv07_ownership_modify,
+        replays=(2, 1), target_sends=(2, 1)),
     CheckSpec(
         "CHK-08", "no_sensitive_exposure", "data_exposure", ("INV-08",), frozenset({"GET"}),
         ("an admin and an agent account in one tenant", "the sensitive-field list"),
