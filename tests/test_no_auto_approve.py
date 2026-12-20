@@ -141,3 +141,89 @@ def test_checker_catches_calls():
     assert human_calls("book.confirm_invariants('me')")
     assert human_calls("book.confirm_low_confidence('INV-08', 'me')")
     assert not human_calls("queue.pending()")
+
+
+# -- plan approvals: agent code may ask for one and use it, never grant, widen or extend it ----------------
+HUMAN_SIDE = {PKG / "safety", PKG / "ui"}
+CHAIN_ONLY = {"human_decision", "plan_approval_requested", "plan_approval_used", "plan_approval_closed"}
+
+
+def chain_writes(source: str) -> list[str]:
+    """Audit events only the safety layer or the human side may write: a forged grant or a forged use."""
+    found = []
+    for n in ast.walk(ast.parse(source)):
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "append"
+                and n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value in CHAIN_ONLY):
+            found.append(n.args[0].value)
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and "approvals.json" in n.value:
+            found.append(n.value)  # the approval files are written by safety code only
+    return found
+
+
+def test_agent_code_cannot_forge_a_grant_or_write_the_approval_files():
+    bad = {str(p.relative_to(ROOT)): v for p in PKG.rglob("*.py")
+           if not any(d in p.parents for d in HUMAN_SIDE) and (v := chain_writes(p.read_text("utf-8")))}
+    assert not bad, f"agent code writes human decisions, plan approval events or approval files: {bad}"
+    assert chain_writes("log.append('human_decision', action='approve_plan')")
+    assert chain_writes("Path('out/plan_approvals.json').write_text('{}')")
+    assert not chain_writes("log.append('agent_action', action='plan_checks')")
+
+
+def test_agent_code_cannot_widen_a_plan_approval(policy, tmp_path):
+    import inspect
+
+    from preflight.safety.approval import PlanApprovals
+    from preflight.safety.audit import AuditLog
+
+    # the only ways to change a plan approval: a person decides it (no binding argument), or it is narrowed
+    public = {n for n, _ in inspect.getmembers(PlanApprovals, inspect.isfunction) if not n.startswith("_")}
+    assert public == {"request", "get", "pending", "refusal", "use", "close", "approve", "deny"}
+    assert list(inspect.signature(PlanApprovals.approve).parameters) == ["self", "approval_id", "approver"]
+    assert list(inspect.signature(PlanApprovals.deny).parameters) == ["self", "approval_id", "approver",
+                                                                      "reason"]
+
+    gw, sent = _gateway(policy, tmp_path)
+    ask = {"plan": "INV-01", "version": "v1", "check": "CHK-01 refund_bound", "label": "refund bound",
+           "endpoints": [{"method": "POST", "template": "/b/{id}/refunds"}], "personas": ["acme_admin"],
+           "budget": 1}
+    rec = gw.request_plan_approval(**ask)
+    PlanApprovals(gw.plan_approvals.path).approve(rec["id"], "Priya Shah")
+    url = "http://127.0.0.1:8000/b/1/refunds"
+    gw.send("POST", url, json_body={}, actor="acme_admin", plan="INV-01", plan_approval_id=rec["id"])
+
+    # asking again for more (another persona, a bigger budget, a longer life) files a NEW request a person
+    # has to decide; the granted one is unchanged and covers nothing more
+    wider = gw.request_plan_approval(**{**ask, "personas": ["acme_admin", "beta_agent"], "budget": 500})
+    assert wider["id"] != rec["id"] and wider["status"] == "pending"
+    assert wider["binding"]["budget"] == 12 and wider["binding"]["ttl_s"] <= 900  # capped all the same
+    for actor in ("acme_admin", "beta_agent"):
+        for pid in (rec["id"], wider["id"]):
+            with pytest.raises(ApprovalRequired):
+                gw.send("POST", url, json_body={}, actor=actor, plan="INV-01", plan_approval_id=pid)
+
+    # widening the granted record on disk is tampering: the kill switch stops everything
+    second = gw.request_plan_approval(**{**ask, "plan": "INV-05"})
+    PlanApprovals(gw.plan_approvals.path).approve(second["id"], "Priya Shah")
+    items = gw.plan_approvals._load()
+    items[second["id"]]["binding"]["personas"] = ["acme_admin", "beta_agent"]
+    gw.plan_approvals._save(items)
+    from preflight.safety.killswitch import KillSwitchEngaged
+
+    with pytest.raises(KillSwitchEngaged):
+        gw.send("POST", url, json_body={}, actor="beta_agent", plan="INV-05", plan_approval_id=second["id"])
+    assert len(sent) == 1
+    grants = [e for e in AuditLog.iter_entries(gw.audit.path)
+              if e["event"] == "human_decision" and e["data"]["action"] == "approve_plan"]
+    assert [g["data"]["by"] for g in grants] == ["Priya Shah", "Priya Shah"]
+
+
+def test_an_agent_named_signer_cannot_grant_a_plan(policy, tmp_path):
+    from preflight.safety.approval import PlanApprovals
+
+    gw, sent = _gateway(policy, tmp_path)
+    rec = gw.request_plan_approval(plan="INV-01", version="v1", check="c", label="l", personas=["a"],
+                                   budget=1, endpoints=[{"method": "POST", "template": "/b/{id}/refunds"}])
+    for signer in ("", "agent", "preflight-bot", "orchestrator", "system"):
+        with pytest.raises(PermissionError):
+            PlanApprovals(gw.plan_approvals.path).approve(rec["id"], signer)
+    assert PlanApprovals(gw.plan_approvals.path).get(rec["id"])["status"] == "pending" and sent == []

@@ -2,7 +2,8 @@
 
     verify                      check every link of out/audit.jsonl (and its head file)
     timeline                    one line per request, response, refusal and decision, in order
-    replay --dry-run            a curl command per request, secrets as <REDACTED>; decisions as comments
+    replay --dry-run            a curl command per request, secrets as <REDACTED>; decisions, holds,
+                                approvals, plan approvals (request, grant, each use, close) as comments
     replay --send SEQ --by NAME re-send the request at SEQ through the gateway [--approval ID]
 
 Options: ``--out DIR`` (default ``out``), and for ``--send`` ``--policy DIR`` holding scope.yaml,
@@ -58,12 +59,32 @@ def _summary(event: str, d: dict[str, Any]) -> tuple[str, str]:
     if event == "approval_used":
         return event, (f"{d.get('approval_id')} approved by {d.get('approved_by')} "
                        f"{d.get('method')} {d.get('url')}")
+    if event == "plan_approval_requested":
+        return "plan_request", (f"{d.get('approval_id')} plan={d.get('plan')} version={d.get('version')} "
+                                f"rules={','.join(d.get('rules') or [])} budget={d.get('budget')} "
+                                f"ttl={d.get('ttl_s')}s personas={','.join(d.get('personas') or [])} "
+                                f"endpoints={';'.join(_endpoints(d))}")
+    if event == "plan_approval_used":
+        return "plan_used", (f"{d.get('approval_id')} {d.get('id', '')} {d.get('actor', '')} "
+                             f"{d.get('method')} {d.get('url')} as {d.get('template')} [{d.get('rule')}] "
+                             f"{d.get('used')}/{d.get('budget')} approved by {d.get('approved_by')}")
+    if event == "plan_approval_closed":
+        return "plan_closed", (f"{d.get('approval_id')} plan={d.get('plan')} used {d.get('used')}/"
+                               f"{d.get('budget')} ({d.get('reason', '')})")
     if event == "human_decision":
         target = d.get("approval_id") or ",".join(d.get("invariants") or []) or ""
+        if d.get("action") in ("approve_plan", "deny_plan"):
+            target += (f" plan={d.get('plan')} version={d.get('version')} budget={d.get('budget')} "
+                       f"binding={str(d.get('binding_sha256', ''))[:12]}")
         reason = f" ({d['reason']})" if d.get("reason") else ""
         return "DECISION", f"{d.get('action')} {target} by {d.get('by')}{reason}".replace("  ", " ")
     keys = ("action", "reason", "detail", "version", "rule")
     return event, " ".join(f"{k}={d[k]}" for k in keys if d.get(k))[:160]
+
+
+def _endpoints(d: dict[str, Any]) -> list[str]:
+    return [f"{e.get('method')} {e.get('template')}" if isinstance(e, dict) else str(e)
+            for e in d.get("endpoints") or []]
 
 
 def timeline(out: Path) -> int:
@@ -92,10 +113,12 @@ def dry_run(out: Path) -> int:
         if e["event"] == "request":
             cut = "  [body cut in the log]" if _CUT.search(str(d.get("body", ""))) else ""
             purpose = f"  purpose={d['purpose']}" if d.get("purpose") else ""
+            plan = f"  plan={d['plan']}" if d.get("plan") else ""
             print(f"# seq {e['seq']} {d.get('id', '')} actor={d.get('actor', '')} "
-                  f"channel={d.get('channel', '')}{purpose}{cut}")
+                  f"channel={d.get('channel', '')}{plan}{purpose}{cut}")
             print(curl(d))
-        elif e["event"] in ("human_decision", "held", "approval_used", "refused"):
+        elif e["event"] in ("human_decision", "held", "approval_used", "refused", "approval_denied",
+                            "plan_approval_requested", "plan_approval_used", "plan_approval_closed"):
             label, text = _summary(e["event"], d)
             print(f"# {label} seq {e['seq']}: {text}")
     return 0
