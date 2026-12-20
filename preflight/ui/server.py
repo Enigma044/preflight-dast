@@ -1,6 +1,7 @@
 """Control-room UI: reads the run state from ``out/`` and lets a human decide.
 
-The human-only actions live here (approve/deny reserved actions, confirm invariants, kill switch),
+The human-only actions live here (approve/deny reserved actions and check-plan approvals, confirm
+invariants, kill switch),
 which is why ``ui/`` is allowed to call them. Serve with:
 ``PREFLIGHT_OUT=out uvicorn preflight.ui.server:app --port 8001``.
 """
@@ -18,7 +19,7 @@ from pydantic import BaseModel
 
 from preflight.discovery.rulebook import Rulebook
 from preflight.orchestrator.hooks import router as deploy_hooks
-from preflight.safety.approval import ApprovalQueue
+from preflight.safety.approval import ApprovalQueue, PlanApprovals
 from preflight.safety.killswitch import KillSwitch
 
 from . import decisions
@@ -48,7 +49,7 @@ def _audit_tail(n: int = 25) -> list[dict[str, Any]]:
     for line in lines:
         e = json.loads(line)
         d = e["data"]
-        keys = ("method", "url", "status", "reason", "rule", "purpose")
+        keys = ("approval_id", "plan", "method", "url", "status", "reason", "rule", "purpose")
         rows.append({"seq": e["seq"], "ts": e["ts"], "event": e["event"],
                      "summary": " ".join(str(d[k]) for k in keys if d.get(k))})
     return rows
@@ -65,7 +66,9 @@ def state() -> dict[str, Any]:
     book = Rulebook(out_dir() / "rulebook.json")
     return {
         "run": _json("state.json", {}), "score": _json("score.json", {}),
-        "pending_approvals": queue.pending(), "awaiting_confirmation": book.awaiting_confirmation(),
+        "pending_approvals": queue.pending(),
+        "pending_plan_approvals": PlanApprovals(out_dir() / "plan_approvals.json").pending(),
+        "awaiting_confirmation": book.awaiting_confirmation(),
         "low_confidence": book.low_confidence_queue(), "audit_tail": _audit_tail(),
         "tickets": _json("tickets.json", []), "plan": _json("plan.json", {}),
     }
@@ -89,6 +92,22 @@ def approve(approval_id: str, who: Who) -> dict[str, Any]:
 def deny(approval_id: str, who: Who) -> dict[str, Any]:
     try:
         return ApprovalQueue(out_dir() / "approvals.json").deny(approval_id, _human(who), who.reason)
+    except (PermissionError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/plan-approvals/{approval_id}/approve")
+def approve_plan(approval_id: str, who: Who) -> dict[str, Any]:
+    try:
+        return PlanApprovals(out_dir() / "plan_approvals.json").approve(approval_id, _human(who))
+    except (PermissionError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/plan-approvals/{approval_id}/deny")
+def deny_plan(approval_id: str, who: Who) -> dict[str, Any]:
+    try:
+        return PlanApprovals(out_dir() / "plan_approvals.json").deny(approval_id, _human(who), who.reason)
     except (PermissionError, KeyError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
