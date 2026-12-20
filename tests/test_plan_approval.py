@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from preflight.execution.client import ApiClient, Inconclusive
 from preflight.safety import ceiling
-from preflight.safety.approval import ApprovalQueue, PlanApprovals, binding_digest, template_regex
+from preflight.safety.approval import ApprovalQueue, PlanApprovals, PlanUse, binding_digest, template_regex
 from preflight.safety.approval import main as approval_cli
 from preflight.safety.audit import AuditLog
 from preflight.safety.audit_cli import main as audit_cli
@@ -418,3 +418,23 @@ def test_the_safety_counters_count_clicks_and_covered_requests(rig):
     counts = (s["plan_approvals_used"], s["reserved_sent"], s["approval_clicks"], s["plan_approval_clicks"])
     assert counts == (2, 2, 1, 1)
 
+
+
+# -- the store on its own: each check holds even without the gateway's own checks -----------------------
+def test_the_store_refuses_past_the_budget_counting_spends_known_from_the_chain(tmp_path):
+    clock = [1000.0]
+    store = PlanApprovals(tmp_path / "plan_approvals.json", wall_clock=lambda: clock[0],
+                          audit=AuditLog(tmp_path / "audit.jsonl", lambda: clock[0]))
+    binding = {"plan": "INV-01", "version": "v1", "check": "c", "label": "l", "rules": ["refund"],
+               "endpoints": [{"method": "POST", "template": "/b/{id}/refunds", "rule": "refund"}],
+               "personas": ["acme_admin"], "budget": 2, "ttl_s": 900, "variations": []}
+    rec = store.request(binding, "agent")
+    store.approve(rec["id"], "Priya Shah")
+    use = PlanUse("INV-01", "refund", "POST", "/b/1/refunds", "acme_admin")
+    assert store.use(rec["id"], use, granted_at=1000.0)["used"] == 1
+    # the file says 1 used, the chain says 2: the larger count wins, so nothing is left
+    assert store.refusal(store.get(rec["id"]), use, 1000.0, used=2).endswith("is spent")
+    assert store.use(rec["id"], use, granted_at=1000.0, used=2) is None
+    assert store.use(rec["id"], use, granted_at=1000.0)["used"] == 2
+    assert store.refusal(store.get(rec["id"]) or {**rec, "status": "approved", "decided_by": "Priya Shah",
+                                                  "used": 2}, use, 1000.0).endswith("is spent")
