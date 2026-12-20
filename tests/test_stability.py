@@ -1,5 +1,6 @@
 """Issue 2: no single fault may crash, hang or wedge a run. Each test reproduces one fault."""
 
+import functools
 from pathlib import Path
 
 import pytest
@@ -1002,11 +1003,20 @@ def test_a_bad_config_stops_the_cli_with_one_clear_line(tmp_path):
 
 
 # -- malformed recorded journeys are left out, never a crash ---------------------------------------
-def _login_entry():
-    import json
+@functools.cache
+def _recorded_login():
+    """One recorded login entry. Generated here, like the rest of the suite: target/data/ exists only
+    after `make data`, and CI does not run it."""
+    from target import gen_data
 
-    har = json.loads((ROOT / "target" / "data" / "journeys.har").read_text(encoding="utf-8"))
-    return next(e for e in har["log"]["entries"] if e["request"]["url"].endswith("/auth/login"))
+    entries = gen_data.journeys()["log"]["entries"]
+    return next(e for e in entries if e["request"]["url"].endswith("/auth/login"))
+
+
+def _login_entry():
+    import copy
+
+    return copy.deepcopy(_recorded_login())
 
 
 def _har(tmp_path, *entries):
@@ -1039,17 +1049,19 @@ def test_a_login_answer_without_a_user_object_still_starts_the_session(tmp_path,
     assert step.session == "agent@acme.test" and step.role is None and step.tenant_id is None
 
 
-@pytest.mark.parametrize("bad", [
-    "junk",
-    _edit(_login_entry(), KeyError, "response"),
-    _edit(_login_entry(), 5, "request", "url"),
-    _edit(_login_entry(), "200", "response", "status"),
-    _edit(_login_entry(), [{"value": "x"}], "request", "headers"),
-    _edit(_login_entry(), [{"name": "a"}], "request", "queryString"),
+@pytest.mark.parametrize("change", [  # applied in the test, so collecting the tests reads no file
+    None,
+    (KeyError, "response"),
+    (5, "request", "url"),
+    ("200", "response", "status"),
+    ([{"value": "x"}], "request", "headers"),
+    ([{"name": "a"}], "request", "queryString"),
 ], ids=["not-an-object", "no-response", "url-number", "status-string", "header-no-name", "query-no-value"])
-def test_a_malformed_entry_is_left_out_with_a_reason_and_the_rest_is_kept(tmp_path, bad):
+def test_a_malformed_entry_is_left_out_with_a_reason_and_the_rest_is_kept(tmp_path, change):
     from preflight.recon.api_map import ApiMap
     from preflight.recon.har_parser import add_to_map, load_steps
+
+    bad = "junk" if change is None else _edit(_login_entry(), *change)
 
     skipped = []
     steps = load_steps(_har(tmp_path, bad, _login_entry()), skipped)
@@ -1088,13 +1100,19 @@ def test_a_file_that_is_not_a_har_or_is_too_big_is_a_clear_error(tmp_path, monke
 
 
 def test_the_run_reports_how_many_har_entries_were_left_out(tmp_path):
+    import json
+    import random
     from types import SimpleNamespace
 
     from preflight.orchestrator.pipeline import build_map
+    from target import gen_data
 
+    rows = gen_data.access_logs(90, random.Random(20261119))
+    (tmp_path / "l90.jsonl").write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    (tmp_path / "l30.jsonl").write_text("\n".join(json.dumps(r) for r in rows if r["ts"] >= "2026-10-20"),
+                                        encoding="utf-8")
     cfg = SimpleNamespace(har=_har(tmp_path, "junk", _login_entry()),
-                          logs_30d=ROOT / "target" / "data" / "access_30d.jsonl",
-                          logs_90d=ROOT / "target" / "data" / "access_90d.jsonl")
+                          logs_30d=tmp_path / "l30.jsonl", logs_90d=tmp_path / "l90.jsonl")
     recon = build_map(cfg, _Client("<html></html>"))
     assert len(recon.steps) == 1 and len(recon.skipped) == 1
 
