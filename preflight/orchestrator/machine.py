@@ -29,6 +29,7 @@ from preflight.planning.planner import plan_checks
 from preflight.recon.har_parser import load_steps
 from preflight.reporting.retest import retest_ticket
 from preflight.reporting.tickets import TicketStore
+from preflight.safety.files import replace_file
 from preflight.safety.gateway import Gateway
 from preflight.safety.killswitch import KillSwitchEngaged
 from preflight.safety.summary import SafetyCounters
@@ -36,6 +37,7 @@ from preflight.triage.triage import triage
 
 from . import watcher
 from .config import Config
+from .events import EventLog
 from .knowledge import KnowledgeKeeper
 from .pipeline import Recon, build_map
 from .state import RunState
@@ -64,9 +66,15 @@ class Orchestrator:
         self.cycles = 0
         self._stop = threading.Event()
         self._stop_reason = "stopped by the operator"
+        self.events = EventLog(cfg.out_dir / "events.json")
+        self.processed: watcher.Snapshot | None = None  # the last deploy whose cycle finished
+        self.hints: list[str] = []  # changed areas named by this deploy's events (release notes)
+        self.asked = 0  # proposals of this deploy that a person has to decide
+        self.checkpoint = cfg.out_dir / "orchestrator.json"
         self.checks: dict[str, Any] = {}
         self.milestones: dict[str, dict[str, float]] = {}  # version -> milestone -> wall-clock time
         self.state = "IDLE"
+        self._restore()
 
     # -- bookkeeping ----------------------------------------------------------------------------
     def _to(self, state: str, msg: str) -> None:
@@ -118,7 +126,12 @@ class Orchestrator:
         try:
             while True:
                 try:
-                    self._cycle(snap or watcher.poll(self.client))
+                    live = snap or watcher.poll(self.client)
+                    if self.processed is not None and not live.changed_from(self.processed):
+                        self._to("MONITORING", f"{live.version} was already processed before the restart "
+                                               "or pause; watching for the next deploy")
+                    else:
+                        self._cycle(live)
                     self._to("MONITORING", "watching for the next deploy")
                     snap = self._wait_for_deploy()
                     if snap is None:
@@ -174,6 +187,17 @@ class Orchestrator:
         self._to("DETECTING", f"deploy {'resumed' if same else 'detected'}: "
                               f"{old.version if old else 'none'} -> {snap.version} "
                               f"(bundle {'changed' if old and old.bundle != snap.bundle else snap.bundle})")
+        # One poll event per cycle: a rollback to a version seen before is a new event, a cycle redone
+        # after a restart is the same one.
+        self.events.add(deploy_id=f"poll:{self.cycles + 1}:{snap.version}:{snap.bundle}",
+                        version=snap.version, source="poll")
+        mine = self.events.start(snap.version)
+        self.hints = sorted({a for e in mine for a in e["changed_areas"]})
+        if notes := [e for e in mine if e["source"] == "webhook"]:
+            self._to("DETECTING", f"deploy event from CI/CD for {snap.version}: changed areas "
+                                  f"{', '.join(self.hints) or 'not given'}")
+            self.gw.audit.append("agent_action", action="deploy_event", version=snap.version,
+                                 events=[e["id"] for e in notes], changed_areas=self.hints)
         self._map()
         self._propose()
         self._await_confirmation(strict=first)
@@ -181,7 +205,8 @@ class Orchestrator:
         last = self.graph.deployments[-1] if self.graph else {"added": [], "changed": []}
         moved = {tuple(n.removeprefix("endpoint:").split(" ", 1)) for n in last["added"] + last["changed"]}
         fresh = sorted((p for p in self.plans.values()
-                        if _signature(p) not in self.ran or (p.method, p.endpoint) in moved), key=_priority)
+                        if _signature(p) not in self.ran or (p.method, p.endpoint) in moved),
+                       key=lambda p: _fresh_order(p, self.hints))
         done = self._run_checks(fresh, "new")
         done |= self._retest(skip=done)
         if self.cfg.post_fix_sweep and not first:
@@ -190,7 +215,41 @@ class Orchestrator:
         self._active_discovery()
         self._mark("cycle_done")
         self.cycles += 1
+        self.events.finish(snap.version)
+        self.processed = snap
+        self._save_checkpoint()
         self._publish()
+
+    # -- restart ------------------------------------------------------------------------------------
+    def _save_checkpoint(self) -> None:
+        """Written only when a cycle finishes, so a deploy interrupted part-way is never marked done."""
+        assert self.processed is not None
+        replace_file(self.checkpoint, json.dumps({
+            "processed": {"version": self.processed.version, "bundle": self.processed.bundle},
+            "cycles": self.cycles, "ran": sorted(self.ran), "checks": self.checks, "sweeps": self.sweeps,
+            "first_proof_s": self.first_proof_s, "milestones": self.milestones,
+            "active_runs": self.knowledge.active_runs}, indent=1, default=str))
+
+    def _restore(self) -> None:
+        """Continue after a restart: tickets, rulebook and graph already live in out/; this brings back
+        which deploy was processed last and what has run, so nothing is redone or asked again."""
+        try:
+            d = json.loads(self.checkpoint.read_text(encoding="utf-8"))
+            p = d["processed"]
+            self.processed = self.snapshot = watcher.Snapshot(str(p["version"]), str(p["bundle"]))
+            self.cycles, self.ran = int(d["cycles"]), set(d["ran"])
+            self.checks, self.sweeps = dict(d["checks"]), dict(d["sweeps"])
+            self.first_proof_s, self.milestones = d.get("first_proof_s"), dict(d.get("milestones", {}))
+            self.knowledge.active_runs = int(d.get("active_runs", 0))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError) as exc:  # unreadable: start over, say so
+            self.processed = self.snapshot = None
+            self.rs.event("IDLE", f"could not resume from {self.checkpoint.name} ({exc}); starting over")
+            return
+        left = len(self.tickets.open_tickets())
+        self.rs.event("IDLE", f"restarted: resuming after {self.processed.version} "
+                              f"({self.cycles} deploys processed, {left} open tickets)")
 
     def _map(self) -> None:
         self._to("MAPPING", "building the API map from the bundle, recorded journeys and logs (no spec)")
@@ -231,6 +290,9 @@ class Orchestrator:
                    for n in (self.graph.deployments[-1]["changed"] if self.graph else [])]
         carried = self.rulebook.propose(proposal, prov, changed)
         self.gw.audit.append("rulebook", **carried)
+        # Counted from the proposal itself, not read back later: a quick person may already have
+        # decided by the time the loop gets to the confirmation step, and that step must still show.
+        self.asked = sum(carried[k] for k in ("new", "endpoint changed", "definition changed", "undecided"))
         if carried["carried"]:
             self._to("PROPOSING", f"{carried['carried']} earlier decisions carry over; "
                                   f"{len(self.rulebook.awaiting_confirmation())} proposals need a person")
@@ -288,7 +350,7 @@ class Orchestrator:
         """Wait for a person to decide on the open proposals. On the first deploy nothing can run
         without them, so running out of time ends the run; later, the confirmed checks go ahead and the
         open proposals wait for the next deploy."""
-        if not self.rulebook.awaiting_confirmation():
+        if not self.asked:
             return
         self._to("AWAITING_CONFIRM", "waiting for a human to confirm the proposed invariants")
         deadline = time.monotonic() + self.cfg.confirm_wait_s
@@ -367,8 +429,16 @@ class Orchestrator:
                 return snap
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError(f"no new deploy within {limit:.0f} s")
-            self._stop.wait(self.cfg.poll_s)
+            self._nap()
         return None
+
+    def _nap(self) -> None:
+        """Wait one poll interval, but wake at once when a deploy event (the webhook) arrives."""
+        seen, until = self.events.mtime(), time.monotonic() + self.cfg.poll_s
+        while time.monotonic() < until and not self._stop.is_set():
+            if self.events.mtime() != seen:
+                return
+            self._stop.wait(min(0.05, self.cfg.poll_s))
 
 
 _RISK_ORDER = {"money": 0, "state_change": 2, "read": 3}
@@ -379,6 +449,18 @@ def _priority(plan: CheckPlan) -> tuple[int, str]:
     spec = check_for(plan.check)
     rank = 1 if spec.vuln_class == "data_exposure" else _RISK_ORDER.get(spec.risk, 3)
     return rank, plan.invariant_id
+
+
+def _fresh_order(plan: CheckPlan, areas: list[str]) -> tuple:
+    """Order of a deploy's new checks: what its release notes named first, then by business risk."""
+    return (not _hinted(plan, areas), *_priority(plan))
+
+
+def _hinted(plan: CheckPlan, areas: list[str]) -> bool:
+    """The release notes named a part of the API this check touches: every word of the area (``bookings``
+    or ``bookings/documents``) is a whole word of the endpoint path; ``book`` does not hint ``/bookings``."""
+    words = set(plan.endpoint.strip("/").split("/"))
+    return any(parts and parts <= words for parts in ({w for w in a.split("/") if w} for a in areas))
 
 
 def _signature(plan: CheckPlan) -> str:

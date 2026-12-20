@@ -40,7 +40,9 @@ def rig(tmp_path):
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
     th = threading.Thread(target=server.run, daemon=True)
     th.start()
-    while not server.started:
+    deadline = time.monotonic() + 15
+    while not server.started:  # fail, never hang, if the server could not start (port taken)
+        assert th.is_alive() and time.monotonic() < deadline, f"target did not start on port {port}"
         time.sleep(0.05)
     base = f"http://127.0.0.1:{port}"
 
@@ -309,3 +311,122 @@ def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
     m = orch.rs.data["milestones"]["v1.2.0"]
     assert m["detected"] < m["first_finding"] < m["checks_done"]
     assert orch.safety_summary()["out_of_scope_sent"] == 0 and orch.safety_summary()["audit_chain_ok"]
+
+
+def _audit(orch, event):
+    return [json.loads(x)["data"] for x in orch.gw.audit.path.read_text().splitlines()
+            if json.loads(x)["event"] == event]
+
+
+def _restarted(orch):
+    """A new process on the same out/: a fresh Orchestrator that only has the files to go on."""
+    return Orchestrator(orch.cfg, orch.gw, RecordedLLM(orch.cfg.recordings_dir))
+
+
+def test_a_restart_carries_on_without_redoing_or_reasking(rig):
+    orch, deploy, human, stop = rig
+    deploy("v1.0.0", "vulnerable", True)
+    threading.Thread(target=human, daemon=True).start()
+    stop_after(orch, 1)
+    assert orch.run() == "stopped"
+    before = {t["id"]: len(t["history"]) for t in orch.tickets.all()}
+    assert len(before) == 6 and len(_audit(orch, "rulebook")) == 1
+
+    again = _restarted(orch)
+    assert again.cycles == 1 and again.processed == orch.processed and again.checks == orch.checks
+    assert any("restarted: resuming after v1.0.0" in e["msg"] for e in again.rs.data["events"])
+
+    def fix_once_watching():
+        while again.state != "MONITORING":
+            time.sleep(0.02)
+        deploy("v1.1.0", "fixed", False)
+
+    threading.Thread(target=fix_once_watching, daemon=True).start()
+    stop_after(again, 2)
+    assert again.run() == "stopped"
+    msgs = [e["msg"] for e in again.rs.data["events"]]
+    assert any("v1.0.0 was already processed before the restart" in m for m in msgs)
+    # v1.0.0 was not mapped, proposed or checked again: one rulebook update per deploy, and the
+    # second carried every decision, so nobody was asked again
+    book = _audit(again, "rulebook")
+    assert [b["new"] for b in book] == [book[0]["new"], 0] and book[1]["carried"] == book[0]["new"]
+    tickets = again.tickets.all()
+    assert {t["id"] for t in tickets} == set(before)
+    assert all(t["status"] == "Resolved" and [h["event"] for h in t["history"]] == ["opened", "resolved"]
+               for t in tickets)
+    assert again.sweeps == {"v1.1.0": []} and set(again.rs.data["milestones"]) == {"v1.0.0", "v1.1.0"}
+    assert again.events.stats() == {"duplicates": 0, "processed": 2}
+
+
+def test_a_deploy_interrupted_by_a_crash_is_redone_after_the_restart(rig, monkeypatch):
+    orch, deploy, human, stop = rig
+    deploy("v1.0.0", "vulnerable", True)
+    threading.Thread(target=human, daemon=True).start()
+
+    def crash(skip):
+        raise RuntimeError("process died mid-cycle")
+
+    monkeypatch.setattr(orch, "_retest", crash)  # after the new checks, before the cycle finishes
+    with pytest.raises(RuntimeError, match="died"):
+        orch.run()
+    assert not orch.checkpoint.exists() and orch.events.stats() == {"duplicates": 0, "processing": 1}
+    first = {t["id"] for t in orch.tickets.all()}
+    assert len(first) == 6
+
+    again = _restarted(orch)
+    assert again.processed is None and again.cycles == 0
+    stop_after(again, 1)
+    assert again.run() == "stopped"
+    tickets = again.tickets.all()
+    assert {t["id"] for t in tickets} == first  # found again, not filed twice
+    assert all(t["status"] == "Open" and t["history"][0]["event"] == "opened" for t in tickets)
+    assert again.events.stats() == {"duplicates": 1, "processed": 1}  # the redone cycle's poll event
+    assert again.checkpoint.exists() and again.processed.version == "v1.0.0"
+
+
+def test_a_signed_deploy_event_wakes_the_watcher_before_the_next_poll(rig):
+    from preflight.orchestrator.events import EventLog
+
+    orch, deploy, human, stop = rig
+    orch.cfg.poll_s = 30  # without the event the change would not be seen for 30 s
+    deploy("v1.0.0", "vulnerable", True)
+    threading.Thread(target=human, daemon=True).start()
+    seen = {}
+
+    def ship():
+        while orch.state != "MONITORING":
+            time.sleep(0.02)
+        time.sleep(0.3)  # the watcher is asleep in its 30 s nap
+        deploy("v1.1.0", "fixed", False)
+        seen["sent"] = time.time()
+        EventLog(orch.cfg.out_dir / "events.json").add(
+            deploy_id="ci-1101", version="v1.1.0", source="webhook", changed_areas=["invoices"])
+
+    threading.Thread(target=ship, daemon=True).start()
+    stop_after(orch, 2)
+    assert orch.run() == "stopped"
+    detected = orch.rs.data["milestones"]["v1.1.0"]["detected"]
+    print(f"deploy event -> detected: {detected - seen['sent']:.3f} s")
+    assert detected - seen["sent"] < 1.5, f"took {detected - seen['sent']:.2f} s to notice the deploy"
+    notes = _audit(orch, "agent_action")
+    assert any(n.get("action") == "deploy_event" and n["changed_areas"] == ["invoices"] for n in notes)
+
+
+def test_a_rollback_to_a_vulnerable_build_reopens_its_tickets(rig):
+    orch, deploy, human, stop = rig
+    deploy("v1.0.0", "vulnerable", True)
+    threading.Thread(target=human, daemon=True).start()
+
+    def ship():
+        for n, (version, mode) in enumerate([("v1.1.0", "fixed"), ("v1.0.0", "vulnerable")], start=1):
+            while not (orch.cycles >= n and orch.state == "MONITORING"):
+                time.sleep(0.02)
+            deploy(version, mode, False)
+
+    threading.Thread(target=ship, daemon=True).start()
+    stop_after(orch, 3)
+    assert orch.run() == "stopped"
+    tickets = orch.tickets.all()
+    assert tickets and all(t["status"] == "Reopened" for t in tickets)
+    # the rollback is its own deploy event, not a duplicate of the first v1.0.0
+    assert orch.events.stats() == {"duplicates": 0, "processed": 3}

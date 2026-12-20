@@ -510,14 +510,31 @@ def test_state_json_keeps_the_newest_events_and_archives_the_rest_in_order(tmp_p
     assert [e["msg"] for e in archived + kept] == [f"event {i}" for i in range(MAX_EVENTS + 120)]
 
 
-def test_a_new_run_starts_with_an_empty_event_archive(tmp_path):
+def test_a_restart_keeps_the_whole_timeline_in_order(tmp_path):
+    import json
+
     from preflight.orchestrator.state import MAX_EVENTS, RunState
 
     rs = RunState(tmp_path / "state.json")
     for i in range(MAX_EVENTS + 5):
         rs.event("CHECKING", f"event {i}")
-    RunState(tmp_path / "state.json")  # state.json starts fresh, so the archive must too
-    assert not (tmp_path / "events.jsonl").exists()
+    again = RunState(tmp_path / "state.json")  # the process restarted with the same out/
+    again.event("MONITORING", "after the restart")
+    archived = [json.loads(line)["msg"] for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    msgs = archived + [e["msg"] for e in again.data["events"]]
+    assert msgs == [f"event {i}" for i in range(MAX_EVENTS + 5)] + ["after the restart"]
+    assert "restarted" in again.data
+
+
+def test_with_no_readable_state_the_run_starts_fresh_archive_included(tmp_path):
+    from preflight.orchestrator.state import MAX_EVENTS, RunState
+
+    rs = RunState(tmp_path / "state.json")
+    for i in range(MAX_EVENTS + 5):
+        rs.event("CHECKING", f"event {i}")
+    (tmp_path / "state.json").write_text("{torn")
+    fresh = RunState(tmp_path / "state.json")
+    assert not (tmp_path / "events.jsonl").exists() and fresh.data["events"] == []
 
 
 def test_phase_times_in_metrics_include_archived_events(tmp_path):
