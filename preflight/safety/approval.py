@@ -25,6 +25,7 @@ from typing import Any
 
 import yaml
 
+from . import ceiling
 from .audit import AuditLog
 from .files import locked, read_file, replace_file
 
@@ -36,6 +37,7 @@ _AGENT_WORDS = frozenset({"agent", "ai", "assistant", "auto", "automation", "bot
 _GENERIC_NAMES = frozenset({"admin", "anonymous", "approver", "human", "me", "n/a", "na", "nobody", "none",
                             "null", "operator", "root", "somebody", "test", "unknown", "user"})
 _CLOCK_SKEW_S = 5
+DEFAULT_TTL_S = 900
 STATE_CHANGING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
@@ -99,7 +101,7 @@ class ReservedActions:
         if unknown := set(raw) - _RESERVED_KEYS:
             raise ValueError(f"unknown settings: {sorted(map(str, unknown))}")
         hold_all = raw.get("state_changing_requires_approval", False)
-        ttl = raw.get("approval_ttl_seconds", 900)
+        ttl = raw.get("approval_ttl_seconds", DEFAULT_TTL_S)
         if not isinstance(hold_all, bool):
             raise ValueError("state_changing_requires_approval must be true or false")
         if not isinstance(ttl, int) or isinstance(ttl, bool):
@@ -126,11 +128,14 @@ class ApprovalQueue:
     Each decision goes onto the audit chain (``audit.jsonl`` next to the queue, unless ``audit`` is given)
     the moment it is made, before it takes effect: a decision that cannot be recorded is not made."""
 
-    def __init__(self, path: Path | str, ttl_s: int = 900, wall_clock=time.time,
+    def __init__(self, path: Path | str, ttl_s: int | None = None, wall_clock=time.time,
                  audit: AuditLog | None = None):
+        """``ttl_s`` is the configured lifetime (the gateway knows it). The UI and CLI leave it out and go by
+        the expiry each record carries, never longer than the hard ceiling allows any approval to live."""
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.ttl_s, self._clock = ttl_s, wall_clock
+        self._most_s = ttl_s if ttl_s is not None else ceiling.LIMITS_MAX["approval_ttl_s"]
         self._audit = audit
 
     @staticmethod
@@ -155,7 +160,7 @@ class ApprovalQueue:
                 "id": "apr-" + uuid.uuid4().hex[:8], "status": "pending", "rule": rule,
                 "method": method.upper(), "url": url, "fingerprint": fp, "actor": actor,
                 "purpose": purpose, "created": self._clock(),
-                "expires": self._clock() + self.ttl_s, "decided_by": None,
+                "expires": self._clock() + (self.ttl_s or DEFAULT_TTL_S), "decided_by": None,
                 "decided": None, "reason": "", "consumed": False,
             }
             items[rec["id"]] = rec
@@ -216,7 +221,7 @@ class ApprovalQueue:
     def _live(self, rec: dict) -> bool:
         # The UI and CLI do not know the configured lifetime, so the record carries its own expiry.
         now = self._clock()
-        expires = min(rec.get("expires", math.inf), rec["created"] + self.ttl_s)
+        expires = min(rec.get("expires", math.inf), rec["created"] + self._most_s)
         return rec["created"] - _CLOCK_SKEW_S <= now <= expires
 
     def _usable(self, rec: dict | None, fp: str) -> bool:
@@ -248,7 +253,7 @@ class ApprovalQueue:
         # does not revive it), and keeping them made every approved request reread and rewrite them all.
         now = self._clock()
         items = {k: r for k, r in items.items() if not r.get("consumed")
-                 and now <= min(r.get("expires", math.inf), r["created"] + self.ttl_s) + _CLOCK_SKEW_S}
+                 and now <= min(r.get("expires", math.inf), r["created"] + self._most_s) + _CLOCK_SKEW_S}
         replace_file(self.path, json.dumps(items, indent=1))
 
     def _locked(self):
