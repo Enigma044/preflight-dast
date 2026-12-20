@@ -14,10 +14,15 @@ confirm_wait_seconds: 120
 poll_seconds: 1
 monitor_timeout_seconds: 120
 post_fix_sweep: true
+# Test accounts: names, roles and tenants only. Their e-mail and password are loaded at start-up from
+# PREFLIGHT_<NAME>_EMAIL / PREFLIGHT_<NAME>_PASSWORD or from credentials_file (git-ignored), kept in
+# memory and masked in every log. `python -m target.gen_data` (run by `make demo`) writes that file with
+# the synthetic target's own accounts. Format: demo/test_accounts.example.yaml.
+credentials_file: target/data/test_accounts.yaml
 accounts:
-  - {name: acme_admin, tenant: acme, role: admin,     email: admin@acme.test, password: "Test-Pass-1!"}
-  - {name: acme_agent, tenant: acme, role: agent,     email: agent@acme.test, password: "Test-Pass-1!"}
-  - {name: acme_sub,   tenant: acme, role: sub_agent, email: sub@acme.test,   password: "Test-Pass-1!"}
-  - {name: beta_admin, tenant: beta, role: admin,     email: admin@beta.test, password: "Test-Pass-1!"}
-  - {name: beta_agent, tenant: beta, role: agent,     email: agent@beta.test, password: "Test-Pass-1!"}
-  - {name: beta_sub,   tenant: beta, role: sub_agent, email: sub@beta.test,   password: "Test-Pass-1!"}
+  - {name: acme_admin, tenant: acme, role: admin}
+  - {name: acme_agent, tenant: acme, role: agent}
+  - {name: acme_sub,   tenant: acme, role: sub_agent}
+  - {name: beta_admin, tenant: beta, role: admin}
+  - {name: beta_agent, tenant: beta, role: agent}
+  - {name: beta_sub,   tenant: beta, role: sub_agent}

@@ -946,6 +946,13 @@ def _demo_config():
 def _write_config(tmp_path, data):
     import yaml
 
+    # Credentials are no longer in the config: give the copy the git-ignored file the demo config names,
+    # so each test still fails (or passes) on the field it is about.
+    creds = tmp_path / "target" / "data" / "test_accounts.yaml"
+    creds.parent.mkdir(parents=True, exist_ok=True)
+    creds.write_text(yaml.safe_dump({"accounts": {a["name"]: {"email": f"{a['name']}@x.test",
+                                                              "password": "Synthetic-Pw-1"}
+                                                  for a in _demo_config()["accounts"]}}), encoding="utf-8")
     (tmp_path / "demo").mkdir(exist_ok=True)
     p = tmp_path / "demo" / "config.yaml"
     p.write_text("" if data is None else yaml.safe_dump(data), encoding="utf-8")
@@ -955,8 +962,8 @@ def _write_config(tmp_path, data):
 @pytest.mark.parametrize("change,where", [
     (lambda d: None, "empty"),
     (lambda d: {k: v for k, v in d.items() if k != "target"}, "target"),
-    (lambda d: {**d, "accounts": [{k: v for k, v in d["accounts"][0].items() if k != "password"}]},
-     "accounts.0.password"),
+    # credentials live in the vault, never in the config: a password there is an error
+    (lambda d: {**d, "accounts": [{**d["accounts"][0], "password": "Test-Pass-1!"}]}, "accounts.0.password"),
     (lambda d: {**d, "approval_wait_seconds": "two minutes"}, "approval_wait_seconds"),
     (lambda d: {**d, "accounts": "acme_admin"}, "accounts"),
     (lambda d: {**d, "accounts": []}, "accounts"),
@@ -972,9 +979,14 @@ def test_a_bad_config_is_a_config_error_naming_the_field(tmp_path, change, where
     assert str(p) in str(err.value)
 
 
-def test_the_demo_config_still_loads_the_same(tmp_path):
+def test_the_demo_config_still_loads_the_same(tmp_path, monkeypatch):
     from preflight.orchestrator.config import load_config
+    from preflight.safety.vault import env_names
 
+    for name in ("acme_admin", "acme_agent", "acme_sub", "beta_admin", "beta_agent", "beta_sub"):
+        email_var, password_var = env_names(name)  # as CI or `make demo` would provide them
+        monkeypatch.setenv(email_var, f"{name.split('_')[1]}@{name.split('_')[0]}.test")
+        monkeypatch.setenv(password_var, "Test-Pass-1!")
     cfg = load_config(ROOT / "demo" / "config.yaml")
     assert cfg.base_url == "http://127.0.0.1:8000" and cfg.har == ROOT / "target" / "data" / "journeys.har"
     assert cfg.routes == ROOT / "target" / "data" / "routes.json" and cfg.out_dir == ROOT / "out"
