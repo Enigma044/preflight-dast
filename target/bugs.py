@@ -14,7 +14,12 @@ BUG_IDS = [f"S{i:02d}" for i in range(1, 29)]  # S21-S28: identity, see target/i
 # Planted only on endpoints a later deploy adds, for the event scenarios. They are not among the 28 that
 # ``make bench`` scores against seeds/seeds.yaml; the deploy-scenario tests prove them instead.
 SCENARIO_BUG_IDS = ["S29"]  # S29: cross-tenant read of a booking's documents (feature booking_documents)
-FEATURES = {"booking_documents": "GET /api/v1/bookings/{bid}/documents, released in v1.2.0"}
+FEATURES = {
+    "booking_documents": "GET /api/v1/bookings/{bid}/documents, released in v1.2.0",
+    # the same endpoint shipped for the mobile app only: the web bundle does not call it
+    "booking_documents_api": "GET /api/v1/bookings/{bid}/documents without the web bundle change",
+    "ui_banner": "a front-end text change: the bundle changes, its API calls do not",
+}
 
 
 @dataclass

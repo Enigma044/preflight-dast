@@ -28,6 +28,7 @@ def _waiter(polls):
                            cfg=SimpleNamespace(monitor_timeout_s=5, poll_s=0), _stop=threading.Event(),
                            events=SimpleNamespace(mtime=lambda: 0.0))
     orch._nap = lambda: Orchestrator._nap(orch)  # the real nap; no webhook event ever arrives here
+    orch._signals = lambda: False  # no access-log route here: only the version and bundle count
     return orch, poll, calls
 
 

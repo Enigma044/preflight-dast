@@ -32,6 +32,7 @@ class Config:
     post_fix_sweep: bool = True
     routes: Path | None = None  # optional router dump the deploy publishes
     service_inventory: Path | None = None  # optional synthetic DNS / certificate / service fixture
+    error_log: Path | None = None  # optional application error log (JSON lines: ts, method, path, status)
 
 
 class _Strict(BaseModel):
@@ -48,6 +49,7 @@ class _Inputs(_Strict):
     logs_90d: str
     routes: str | None = None
     service_inventory: str | None = None
+    error_log: str | None = None
 
 
 class _Account(_Strict):
@@ -99,4 +101,5 @@ def load_config(path: Path | str) -> Config:
         post_fix_sweep=f.post_fix_sweep,
         routes=rel(f.inputs.routes) if f.inputs.routes else None,
         service_inventory=rel(f.inputs.service_inventory) if f.inputs.service_inventory else None,
+        error_log=rel(f.inputs.error_log) if f.inputs.error_log else None,
     )

@@ -76,7 +76,7 @@ class KnowledgeKeeper:
         return report, intro
 
     def update(self, recon: Recon, version: str, bundle: str, confirmed: list[tuple[str, str, str]],
-               active: bool) -> KnowledgeGraph:
+               active: bool, trigger: str = "") -> KnowledgeGraph:
         notes: list[str] = []
         routes = self._routes(version, notes)
         inventory = self._inventory(notes)
@@ -85,7 +85,7 @@ class KnowledgeKeeper:
                                      intro, routes or None, inventory, confirmed), self.policy)
         graph.notes.extend(notes)
         merged = merge(KnowledgeGraph.load(self.path), graph, version, bundle,
-                       datetime.now(UTC).isoformat(timespec="seconds"), active=active)
+                       datetime.now(UTC).isoformat(timespec="seconds"), active=active, trigger=trigger)
         merged.save(self.path)
         return merged
 

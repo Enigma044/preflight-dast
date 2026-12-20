@@ -124,7 +124,9 @@ class CheckContext:
             if e["path"] == template:
                 for vals in e["examples"].values():
                     out += [v for v in vals if v not in out]
-        if not out:  # seen only in the bundle (a new release): use ids recorded for the same parameter
+        # A new endpoint has few ids of its own (one log line, or none when only the bundle calls it): add
+        # ids recorded for the same parameter elsewhere, so each tenant can still be represented.
+        if len(out) < limit:
             names = set(path_params(template))
             for e in self.amap["endpoints"]:
                 for name, vals in e["examples"].items():

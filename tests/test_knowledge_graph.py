@@ -418,3 +418,45 @@ def test_graph_refuses_unknown_kinds_and_dangling_edges():
     b = g.node("endpoint", "GET /x")
     with pytest.raises(GraphError):
         g.edge(a, "teleports_to", b)
+
+
+def _one(needs_auth=None, basis=None, qtype="string", path="/a"):
+    g = KnowledgeGraph()
+    nid = g.node("endpoint", f"GET {path}", method="GET", path=path, present=True, roles_allowed=[],
+                 roles_denied=[], needs_auth=needs_auth, auth_basis=basis)
+    g.edge(nid, "has_param", g.node("parameter", f"GET {path}#query.q", location="query", param="q",
+                                    type=qtype))
+    return g
+
+
+def test_a_login_rule_learned_two_ways_is_not_a_change():
+    v1 = merge(None, _one(False, "anonymous_probe"), "v1", "b1", "t")  # the server answers anyone
+    v2 = merge(v1, _one(True, "har"), "v2", "b2", "t")  # the recorded client sent a token anyway
+    assert v2.deployments[-1]["changed"] == []
+
+
+def test_a_login_rule_that_really_changed_is_a_change():
+    v1 = merge(None, _one(False, "anonymous_probe"), "v1", "b1", "t")
+    v2 = merge(v1, _one(True, "anonymous_probe"), "v2", "b2", "t")  # the probe is now refused
+    assert v2.deployments[-1]["changed"] == ["endpoint:GET /a"]
+    v3 = merge(v2, _one(True, "anonymous_probe", qtype="number"), "v3", "b3", "t")
+    assert v3.deployments[-1]["changed"] == ["endpoint:GET /a"]  # a changed parameter still counts
+
+
+def test_a_rollback_is_one_more_deploy_and_keeps_where_the_version_came_from():
+    v1 = merge(None, _one(), "v1.0.0", "b1", "t1")
+    both = _one()
+    both.nodes.update(_one(path="/new").nodes)
+    v2 = merge(v1, both, "v1.1.0", "b2", "t2")
+    back = merge(v2, _one(), "v1.0.0", "b1", "t3")  # rolled back
+    assert [(d["version"], d["rollback"]) for d in back.deployments] == [
+        ("v1.0.0", False), ("v1.1.0", False), ("v1.0.0", True)]
+    assert back.deployments[-1]["removed"] == ["endpoint:GET /new"] and back.deployments[-1]["added"] == []
+    assert back.nodes["deployment:v1.0.0"]["previous"] is None  # not overwritten by the rollback
+    assert back.nodes["deployment:v1.0.0"]["detected_at"] == "t1"
+    again = merge(back, _one(), "v1.0.0", "b1", "t4")  # the same rollback mapped again: no new entry
+    assert [d["version"] for d in again.deployments] == ["v1.0.0", "v1.1.0", "v1.0.0"]
+    nxt = merge(again, _one(), "v1.2.0", "b3", "t5")  # the rollback is now part of the history
+    first = nxt.nodes["deployment:v1.0.0"]
+    assert first["previous"] is None and first["bundle"] == "b1"
+    assert nxt.nodes["deployment:v1.2.0"]["previous"] == "v1.0.0"

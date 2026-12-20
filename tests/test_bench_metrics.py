@@ -31,8 +31,29 @@ def test_deploy_rows_measure_from_the_moment_of_the_deploy():
              "v2": {"detected": 201.0}}
     rows = deploy_rows(deploys, marks)
     assert rows[0] == {"version": "v1", "deployed_at": 99.0, "detect_s": 1.0, "first_finding_s": 3.25,
-                       "checks_done_s": 5.0, "cycle_done_s": 10.0}
+                       "checks_done_s": 5.0, "cycle_done_s": 10.0, "changed_endpoint_finding_s": None,
+                       "event_to_inventory_s": None, "event_to_checks_selected_s": None,
+                       "event_to_first_check_s": None, "event_to_finding_s": None, "queue_delay_s": None}
     assert rows[1]["detect_s"] == 1.0 and rows[1]["first_finding_s"] is None  # a fix deploy finds nothing
+
+
+def test_deploy_rows_measure_each_stage_from_the_first_signal_of_the_deploy():
+    marks = {"v2": {"event": 199.5, "detected": 200.25, "inventory_ready": 203.0, "checks_selected": 204.0,
+                    "first_check": 204.5, "first_finding": 206.0, "first_finding_changed_endpoint": 206.0}}
+    row = deploy_rows([{"version": "v2", "ts": 199.0}], marks)[0]
+    assert row["queue_delay_s"] == 0.75  # the webhook came in before the watcher started the cycle
+    assert (row["event_to_inventory_s"], row["event_to_checks_selected_s"], row["event_to_first_check_s"],
+            row["event_to_finding_s"]) == (3.5, 4.5, 5.0, 6.5)
+    assert row["changed_endpoint_finding_s"] == 7.0
+
+
+def test_latency_spread_is_median_and_nearest_rank_p95():
+    from bench.metrics import spread
+
+    assert spread([]) == spread([None]) == {"n": 0, "median": None, "p95": None}
+    assert spread([3.0, None, 1.0]) == {"n": 2, "median": 2.0, "p95": 3.0}
+    assert spread([float(i) for i in range(1, 21)]) == {"n": 20, "median": 10.5, "p95": 19.0}
+    assert spread([float(i) for i in range(1, 101)])["p95"] == 95.0
 
 
 def test_collect_writes_metrics_json(tmp_path):

@@ -192,6 +192,10 @@ def test_hinted_checks_run_first_then_by_risk():
 
     assert order([]) == [REFUND.invariant_id, DOCS.invariant_id, INVOICE.invariant_id]
     assert order(["invoices"]) == [INVOICE.invariant_id, REFUND.invariant_id, DOCS.invariant_id]
+    # an endpoint failing with 5xx since the deploy is checked first too
+    spike = ["GET /api/v1/invoices/{invoice_id}"]
+    hot = sorted([INVOICE, REFUND, DOCS], key=lambda p: _fresh_order(p, [], spike))
+    assert [p.invariant_id for p in hot] == [INVOICE.invariant_id, REFUND.invariant_id, DOCS.invariant_id]
 
 
 def test_a_huge_chunked_body_with_no_length_is_cut_off_while_streaming(tmp_path, monkeypatch):

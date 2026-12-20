@@ -65,7 +65,7 @@ def state() -> dict[str, Any]:
         "run": _json("state.json", {}), "score": _json("score.json", {}),
         "pending_approvals": queue.pending(), "awaiting_confirmation": book.awaiting_confirmation(),
         "low_confidence": book.low_confidence_queue(), "audit_tail": _audit_tail(),
-        "tickets": _json("tickets.json", []),
+        "tickets": _json("tickets.json", []), "plan": _json("plan.json", {}),
     }
 
 

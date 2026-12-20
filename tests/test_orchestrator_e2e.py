@@ -310,6 +310,9 @@ def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
     assert docs_ticket["opened_on_version"] == "v1.2.0"
     m = orch.rs.data["milestones"]["v1.2.0"]
     assert m["detected"] < m["first_finding"] < m["checks_done"]
+    assert (m["event"] <= m["detected"] < m["inventory_ready"] < m["checks_selected"] <= m["first_check"]
+            <= m["first_finding_changed_endpoint"] < m["checks_done"])
+    assert "first_finding_changed_endpoint" not in orch.rs.data["milestones"]["v1.1.0"]  # nothing new there
     assert orch.safety_summary()["out_of_scope_sent"] == 0 and orch.safety_summary()["audit_chain_ok"]
 
 
@@ -430,3 +433,77 @@ def test_a_rollback_to_a_vulnerable_build_reopens_its_tickets(rig):
     assert tickets and all(t["status"] == "Reopened" for t in tickets)
     # the rollback is its own deploy event, not a duplicate of the first v1.0.0
     assert orch.events.stats() == {"duplicates": 0, "processed": 3}
+
+
+def _wait_for(pred, what, timeout=30):
+    end = time.monotonic() + timeout
+    while not pred():
+        assert time.monotonic() < end, f"timed out waiting for {what}"
+        time.sleep(0.05)
+
+
+def test_signals_without_a_new_version_banner_host_errors_and_a_route_only_traffic_shows(rig):
+    import os
+
+    import yaml
+
+    from preflight.orchestrator.signals import LogTail
+
+    orch, deploy, human, stop = rig
+    out = orch.cfg.out_dir
+    inv = yaml.safe_load((ROOT / "target" / "service_inventory.yaml").read_text())
+    orch.cfg.service_inventory = out.parent / "inventory.yaml"
+    orch.cfg.service_inventory.write_text(yaml.safe_dump(inv))
+    orch.cfg.error_log = out.parent / "errors.jsonl"
+    orch.cfg.error_log.write_text("")
+    orch.errors = LogTail(orch.cfg.error_log)
+    deploy("v1.0.0", "vulnerable", True)
+    threading.Thread(target=human, daemon=True).start()
+    msgs = lambda: [e["msg"] for e in orch.rs.data["events"]]  # noqa: E731
+
+    def operate():
+        _wait_for(lambda: orch.cycles >= 1 and orch.state == "MONITORING", "the first deploy")
+        deploy("v1.0.0", "vulnerable", False, features=["ui_banner"])  # text only
+        _wait_for(lambda: any("nothing new to test" in m for m in msgs()), "the banner to be skipped")
+        inv["dns"].append({"name": "beta.waypoint.test", "type": "A", "value": "127.0.0.1",
+                           "service": "waypoint-api"})
+        orch.cfg.service_inventory.write_text(yaml.safe_dump(inv))
+        os.utime(orch.cfg.service_inventory, (time.time() + 5, time.time() + 5))
+        _wait_for(lambda: any("new host" in m for m in msgs()), "the new host to be flagged")
+        with orch.cfg.error_log.open("a") as fh:
+            for i in range(3):
+                fh.write(json.dumps({"ts": "2026-12-20T10:00:00Z", "method": "GET",
+                                     "path": f"/api/v1/invoices/INV-{i}", "status": 500}) + "\n")
+        # the mobile app's endpoint ships with no version bump and no web bundle change
+        deploy("v1.0.0", "vulnerable", False, features=["ui_banner", "booking_documents_api"])
+        time.sleep(0.5)
+        assert orch.cycles == 1  # nothing the watcher polls has changed
+        line = json.dumps({"ts": "2026-12-20T10:01:00Z", "method": "GET",
+                           "path": "/api/v1/bookings/BK-2001/documents", "status": 200, "source": "mobile"})
+        for log in (orch.cfg.logs_30d, orch.cfg.logs_90d):
+            with log.open("a") as fh:
+                fh.write("\n" + line + "\n" + '{"method": "GET", "path": "/half-writ')  # a torn last line
+
+    threading.Thread(target=operate, daemon=True).start()
+    stop_after(orch, 2)
+    assert orch.run() == "stopped"
+
+    assert [(e["source"], e["state"]) for e in orch.events.all()] == [
+        ("poll", "processed"), ("bundle", "processed"), ("access_log", "processed")]
+    graph = json.loads((out / "knowledge_graph.json").read_text())
+    last = graph["deployments"][-1]
+    assert [d["version"] for d in graph["deployments"]] == ["v1.0.0", "v1.0.0"]
+    assert last["trigger"].startswith("access log: new route GET /api/v1/bookings/{booking_id}/documents")
+    assert (last["added"], last["removed"], last["changed"], last["rollback"]) == (
+        ["endpoint:GET /api/v1/bookings/{booking_id}/documents"], [], [], False)
+    docs = next(t for t in orch.tickets.all() if t["invariant_id"] == DOCS)
+    assert docs["status"] == "Open" and docs["opened_on_version"] == "v1.0.0"  # S29 caught from traffic
+    # only the new route was checked as new; nothing else ran again as new
+    i = max(n for n, m in enumerate(msgs()) if m.startswith("access log: new route"))
+    new_checks = [m for m in msgs()[i:] if m.startswith("INV-") and "normal flow" in m]
+    assert new_checks and all("documents" in m for m in new_checks)
+    assert any("5xx spike since the last deploy on GET /api/v1/invoices/{invoice_id}" in m for m in msgs())
+    flagged = [a for a in _audit(orch, "agent_action") if a.get("action") == "new_host_flagged"]
+    assert flagged == [{"action": "new_host_flagged", "hosts": ["beta.waypoint.test"], "tested": False}]
+    lines = orch.gw.audit.path.read_text().splitlines()  # never contacted: only the flag names it
+    assert [ln for ln in lines if "beta.waypoint.test" in ln and '"new_host_flagged"' not in ln] == []

@@ -50,15 +50,31 @@ def deploy_rows(deploys: list[dict[str, Any]], milestones: dict[str, dict[str, f
     ``deploys[i]["ts"]`` is taken just before the deploy request is sent, so every figure is an upper
     bound and never negative."""
     names = {"detected": "detect_s", "first_finding": "first_finding_s", "checks_done": "checks_done_s",
-             "cycle_done": "cycle_done_s"}
+             "cycle_done": "cycle_done_s", "first_finding_changed_endpoint": "changed_endpoint_finding_s"}
+    # measured from the first signal of the deploy (webhook or poll), all on the agent's own clock
+    since_event = {"inventory_ready": "event_to_inventory_s", "checks_selected": "event_to_checks_selected_s",
+                   "first_check": "event_to_first_check_s", "first_finding": "event_to_finding_s",
+                   "detected": "queue_delay_s"}
     rows = []
     for d in deploys:
         marks = milestones.get(d["version"], {})
         row: dict[str, Any] = {"version": d["version"], "deployed_at": d["ts"]}
         for name, key in names.items():
             row[key] = round(marks[name] - d["ts"], 2) if name in marks else None
+        for name, key in since_event.items():
+            row[key] = round(marks[name] - marks["event"], 2) if name in marks and "event" in marks else None
         rows.append(row)
     return rows
+
+
+def spread(values: list[float | None]) -> dict[str, float | int | None]:
+    """Median and p95 (nearest rank) of the values that exist."""
+    xs = sorted(v for v in values if v is not None)
+    if not xs:
+        return {"n": 0, "median": None, "p95": None}
+    mid = len(xs) // 2
+    median = xs[mid] if len(xs) % 2 else (xs[mid - 1] + xs[mid]) / 2
+    return {"n": len(xs), "median": round(median, 2), "p95": xs[max(0, -(-95 * len(xs) // 100) - 1)]}
 
 
 def archived_events(out_dir: Path) -> list[dict[str, Any]]:
@@ -100,6 +116,10 @@ def collect(out_dir: Path, deploys: list[dict[str, Any]], wall_s: float, result:
         "deploy_to_first_finding_s": rows[0]["first_finding_s"] if rows else None,
         "phases_s": phase_seconds(archived_events(out_dir) + state.get("events", [])),
         "deploys": rows,
+        "latency": {"deploy_to_detect_s": spread([r["detect_s"] for r in rows]),
+                    "deploy_to_changed_endpoint_finding_s": spread([r["changed_endpoint_finding_s"]
+                                                                    for r in rows]),
+                    "queue_delay_s": spread([r["queue_delay_s"] for r in rows])},
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1), encoding="utf-8")
     return metrics

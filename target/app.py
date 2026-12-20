@@ -218,6 +218,8 @@ export const pnr = (code) => call("GET", `/pnr/${code}`);
 # Added to the bundle by the release that ships the feature (v1.2.0 in the event scenario).
 DOCUMENTS_JS = """export const bookingDocuments = (id) => call("GET", `/bookings/${id}/documents`);
 """
+BANNER_JS = """export const banner = "Holiday fares are live";
+"""
 # Routes that exist only in builds with the named feature; the router dump leaves them out otherwise.
 FEATURE_ROUTES = {("GET", "/api/v1/bookings/{bid}/documents"): "booking_documents"}
 
@@ -227,6 +229,8 @@ async def app_js():
     js = APP_JS.replace("__VERSION__", bugs.state.version)
     if bugs.released("booking_documents"):
         js += DOCUMENTS_JS
+    if bugs.released("ui_banner"):
+        js += BANNER_JS
     return PlainTextResponse(js, media_type="application/javascript")
 
 
@@ -407,7 +411,7 @@ async def refund(bid: str, body: RefundIn, user: User = Depends(current_user)):
 @app.get("/api/v1/bookings/{bid}/documents")
 async def booking_documents(bid: str, user: User = Depends(current_user)):
     """Released in v1.2.0 (feature ``booking_documents``); not found in earlier builds."""
-    if not bugs.released("booking_documents"):
+    if not (bugs.released("booking_documents") or bugs.released("booking_documents_api")):
         fail(404, "Not Found")
     if vulnerable("S29"):  # S29: no tenant check on the new documents read
         b = world.bookings.get(bid) or fail(404, "booking not found")
