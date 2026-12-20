@@ -43,6 +43,8 @@ applicability:
     - {steps: [booking_lifecycle.refund]}
   INV-02:
     - {methods: [GET], path_param: true, response_fields_any: [tenant_id]}
+    # a booking's sub-resources belong to the booking's tenant, even before any response was seen
+    - {methods: [GET], path_param: true, path: '^/api/v\d+/bookings/\{[a-z_]+\}/[a-z_]+$'}
   INV-03:
     - {role_split: true}
     - {path: '/admin/'}

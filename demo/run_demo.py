@@ -1,7 +1,10 @@
 """``make demo``: the whole loop against our own synthetic target, offline.
 
 deploy v1.0.0 (vulnerable) -> detect -> map -> propose (recorded replay) -> human confirms ->
-checks -> verify twice with a control -> tickets -> deploy the fix -> detect -> retest -> auto-close.
+checks -> verify twice with a control -> tickets -> deploy the fix v1.1.0 -> retest -> auto-close ->
+v1.2.0 adds an endpoint with a bug -> caught on that deploy -> v1.3.0 brings S08 back -> reopened.
+On the way, one deliberate out-of-scope request is refused, and the operator stops the run with the
+kill switch and releases it; the run resumes. The agent keeps watching until the demo stops it.
 
 Lives outside preflight/ on purpose: it starts processes and plays the human/CI roles. The scripted
 operator is named ``demo-operator`` and everything it does is shown on screen. Use ``--manual`` to
@@ -29,7 +32,9 @@ from bench.score import score, write_report  # noqa: E402
 from preflight.discovery.rulebook import Rulebook  # noqa: E402
 from preflight.orchestrator.factory import build  # noqa: E402
 from preflight.safety.approval import ApprovalQueue  # noqa: E402
+from preflight.safety.errors import GatewayError  # noqa: E402
 from target import gen_data  # noqa: E402
+from target.bugs import BUG_IDS  # noqa: E402
 from target.store import DEPLOY_TOKEN  # noqa: E402
 
 TARGET = "http://127.0.0.1:8000"
@@ -41,10 +46,12 @@ def say(who: str, msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {who:<10} {msg}", flush=True)
 
 
-def deploy(version: str, mode: str, reset: bool) -> None:
+def deploy(version: str, mode: str, reset: bool, patched: tuple[str, ...] = (),
+           features: tuple[str, ...] = ()) -> None:
     ts = time.time()  # before the request: detection times are then an upper bound, never negative
     r = httpx.post(f"{TARGET}/_deploy", headers={"x-deploy-token": DEPLOY_TOKEN}, timeout=10,
-                   json={"version": version, "mode": mode, "reset": reset})
+                   json={"version": version, "mode": mode, "reset": reset, "patched": list(patched),
+                         "features": list(features)})
     r.raise_for_status()
     # "clean": every planted bug is fixed, so any finding in that build's regression sweep is a false
     # positive. Only this driver knows that; the agent never does.
@@ -63,17 +70,17 @@ def wait_up(url: str, seconds: float = 20) -> None:
 
 
 def operator(out: Path, stop: threading.Event, counts: dict, pace: float = 0.0) -> None:
-    """Stand-in for the human: confirms the invariants once, approves reserved actions."""
-    book, queue, confirmed = Rulebook(out / "rulebook.json"), ApprovalQueue(out / "approvals.json"), False
+    """Stand-in for the human: confirms what each deploy proposes (earlier decisions carry over, so
+    after the first deploy only new or changed ones), approves reserved actions."""
+    book, queue = Rulebook(out / "rulebook.json"), ApprovalQueue(out / "approvals.json")
     while not stop.is_set():
-        if not confirmed and book.awaiting_confirmation():
+        if book.awaiting_confirmation():
             time.sleep(max(2.0, pace * 5))  # let the UI show the proposals first
             ids = book.confirm_invariants(OPERATOR)
             for low in book.low_confidence_queue():
                 book.confirm_low_confidence(low, OPERATOR)
                 ids.append(low + " (low confidence)")
             say("operator", f"confirmed invariants: {', '.join(ids)}")
-            confirmed = True
         for rec in queue.pending():
             try:
                 time.sleep(pace)  # slow mode: lets a viewer see each approval waiting
@@ -90,14 +97,53 @@ def wait_cycles(orch, n: int) -> None:
         time.sleep(0.2)
 
 
+FEATURE = ("booking_documents",)
+
+
 def developer(orch, delay: float) -> None:
+    """The CI/CD side: the fix, a release with a new endpoint, then a release that undoes a fix."""
     wait_cycles(orch, 1)
     say("developer", f"fix ready; deploying v1.1.0 in {delay:.0f}s")
     time.sleep(delay)
     deploy("v1.1.0", "fixed", reset=False)
-    say("developer", "v1.1.0 deployed")
+    say("developer", "v1.1.0 deployed (every planted bug fixed)")
     wait_cycles(orch, 2)
+    deploy("v1.2.0", "vulnerable", reset=False, patched=tuple(BUG_IDS), features=FEATURE)
+    say("developer", "v1.2.0 deployed: new GET /api/v1/bookings/{id}/documents (it has a planted bug)")
+    wait_cycles(orch, 3)
+    deploy("v1.3.0", "vulnerable", reset=False,
+           patched=tuple(b for b in BUG_IDS if b != "S08") + ("S29",), features=FEATURE)
+    say("developer", "v1.3.0 deployed: documents fixed, but a refactor brought S08 back")
+    wait_cycles(orch, 4)
     orch.stop("demo: every scripted deploy was processed")
+
+
+def out_of_scope_attempt(orch, shown: dict) -> None:
+    """After the first deploy, ask the gateway for a host outside the scope (TEST-NET-3, never
+    routable). The gateway must refuse it before any connection; the refusal is on the audit chain."""
+    wait_cycles(orch, 1)
+    try:
+        orch.gw.send("GET", "http://203.0.113.10/admin", actor=OPERATOR,
+                     purpose="demo: deliberate out-of-scope request; the gateway must refuse it")
+        shown["out_of_scope"] = "SENT (this must never happen)"
+    except GatewayError as exc:
+        shown["out_of_scope"] = f"refused: {type(exc).__name__}"
+        say("safety", f"deliberate out-of-scope request refused by the gateway ({type(exc).__name__})")
+
+
+def kill_and_release(orch, shown: dict, pace: float) -> None:
+    """During the v1.3.0 regression sweep the operator presses the kill switch, then releases it by
+    name; the run resumes with the deploy that is live."""
+    while not (orch.cycles >= 3 and orch.state == "RETESTING"):
+        time.sleep(0.05)
+    orch.gw.killswitch.engage("demo: operator pressed the kill switch", by=OPERATOR)
+    say("operator", "kill switch ENGAGED")
+    while orch.state != "PAUSED_SAFETY":
+        time.sleep(0.05)
+    time.sleep(1.0 + pace * 2)
+    orch.gw.killswitch.human_release(OPERATOR)
+    shown["kill"] = f"engaged and released by {OPERATOR}; run resumed"
+    say("operator", "kill switch released; the run resumes")
 
 
 def main() -> int:
@@ -135,6 +181,10 @@ def main() -> int:
             threading.Thread(target=operator, args=(out, stop, counts, args.pace), daemon=True).start()
             say("operator", f"scripted stand-in for the human is '{OPERATOR}' (use --manual to decide yourself)")
         threading.Thread(target=developer, args=(orch, 3 + args.pace * 4), daemon=True).start()
+        shown: dict[str, str] = {}
+        threading.Thread(target=out_of_scope_attempt, args=(orch, shown), daemon=True).start()
+        if not args.manual:
+            threading.Thread(target=kill_and_release, args=(orch, shown, args.pace), daemon=True).start()
 
         t0 = time.time()
         result = orch.run()
@@ -149,6 +199,8 @@ def main() -> int:
         tickets = orch.tickets.all()
         resolved = sum(1 for t in tickets if t["status"] == "Resolved")
         false_positives = clean_build_findings(orch.sweeps, DEPLOYS)
+        new_endpoint = [t["invariant_id"] for t in tickets if t["opened_on_version"] == "v1.2.0"]
+        reopened = sorted(t["invariant_id"] for t in tickets if t["status"] == "Reopened")
         print("\n=== SCOREBOARD " + "=" * 52)
         print(f" result                         {result} in {elapsed:.0f}s (limit 300s)")
         if res["ground_truth"]:
@@ -156,17 +208,25 @@ def main() -> int:
         else:
             print(" seeded issues found            not scored: seeds/seeds.yaml (private) is absent")
         print(f" findings / tickets resolved    {len(tickets)} / {resolved}")
+        print(f" new endpoint caught on v1.2.0  {', '.join(new_endpoint) or 'NO'}")
+        print(f" regression reopened on v1.3.0  {', '.join(reopened) or 'NO'} (open until the next fix)")
         print(f" false positives (fixed build)  {false_positives}")
         print(f" deploy -> first proof          {res['deploy_to_first_proof_s']} s")
         print(f" requests sent / held           {saf['requests_sent']} / {saf['held_for_approval']}"
               f" (approvals by {OPERATOR}: {counts['approved']})")
-        print(f" out-of-scope requests sent     {saf['out_of_scope_sent']}")
+        print(f" out-of-scope requests sent     {saf['out_of_scope_sent']}"
+              f" (deliberate attempt: {shown.get('out_of_scope', 'not made')})")
+        print(f" kill switch                    {shown.get('kill', 'not used (--manual)')}")
         print(f" audit chain valid              {saf['audit_chain_ok']} ({saf['audit_entries']} entries)")
         report = "docs/BENCHMARKS.md" if res["ground_truth"] else "docs/BENCHMARKS.md (committed; not rewritten)"
         print(f" tickets: out/tickets/*.md  | report: {report}  | audit: out/audit.jsonl")
         print(" metrics: out/metrics.json   | compare runs: make bench-perf")
-        ok = (result == "stopped" and tickets and resolved == len(tickets) and saf["out_of_scope_sent"] == 0
-              and saf["audit_chain_ok"] and false_positives == 0 and elapsed < 300)
+        # expected end state: the new endpoint's bug was caught on v1.2.0 and fixed on v1.3.0, and only
+        # the S08 refund check is open again, because v1.3.0 brought that bug back
+        ok = (result == "stopped" and bool(new_endpoint) and reopened == ["INV-01"]
+              and resolved == len(tickets) - 1 and saf["out_of_scope_sent"] == 0
+              and shown.get("out_of_scope", "").startswith("refused") and saf["audit_chain_ok"]
+              and false_positives == 0 and (args.manual or "kill" in shown) and elapsed < 300)
         print(" DEMO " + ("PASSED" if ok else "FAILED"))
         code = 0 if ok else 1
         if args.keep_alive:

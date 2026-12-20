@@ -121,6 +121,7 @@ class DeployIn(BaseModel):
     mode: str
     patched: list[str] = []
     reset: bool = False
+    features: list[str] = []
 
 
 # ---------------------------------------------------------------------------------- helpers
@@ -176,7 +177,7 @@ async def deploy(body: DeployIn, request: Request):
     if request.headers.get("x-deploy-token") != DEPLOY_TOKEN:
         fail(403, "bad deploy token")
     try:
-        bugs.deploy(body.version, body.mode, body.patched)
+        bugs.deploy(body.version, body.mode, body.patched, body.features)
     except ValueError as exc:
         fail(422, str(exc))
     if body.reset:
@@ -214,12 +215,19 @@ export const confirmEmail = (token) => call("POST", "/agency/profile/email/confi
 export const wallet = () => call("GET", "/wallet");
 export const pnr = (code) => call("GET", `/pnr/${code}`);
 """
+# Added to the bundle by the release that ships the feature (v1.2.0 in the event scenario).
+DOCUMENTS_JS = """export const bookingDocuments = (id) => call("GET", `/bookings/${id}/documents`);
+"""
+# Routes that exist only in builds with the named feature; the router dump leaves them out otherwise.
+FEATURE_ROUTES = {("GET", "/api/v1/bookings/{bid}/documents"): "booking_documents"}
 
 
 @app.get("/static/app.js", response_class=PlainTextResponse)
 async def app_js():
-    return PlainTextResponse(APP_JS.replace("__VERSION__", bugs.state.version),
-                             media_type="application/javascript")
+    js = APP_JS.replace("__VERSION__", bugs.state.version)
+    if bugs.released("booking_documents"):
+        js += DOCUMENTS_JS
+    return PlainTextResponse(js, media_type="application/javascript")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -394,6 +402,20 @@ async def refund(bid: str, body: RefundIn, user: User = Depends(current_user)):
     rid = f"RF-{world.next('refund'):04d}"
     world.refunds.append(dict(id=rid, booking_id=bid, amount=body.amount, by=user.id))
     return {"refund_id": rid, "refunded_total": b["refunded_total"]}
+
+
+@app.get("/api/v1/bookings/{bid}/documents")
+async def booking_documents(bid: str, user: User = Depends(current_user)):
+    """Released in v1.2.0 (feature ``booking_documents``); not found in earlier builds."""
+    if not bugs.released("booking_documents"):
+        fail(404, "Not Found")
+    if vulnerable("S29"):  # S29: no tenant check on the new documents read
+        b = world.bookings.get(bid) or fail(404, "booking not found")
+    else:
+        b = tenant_booking(bid, user)
+    return {"booking_id": bid, "tenant_id": b["tenant_id"], "documents": [
+        {"type": "voucher", "name": f"voucher-{bid}.pdf"},
+        {"type": "itinerary", "name": f"itinerary-{bid}.pdf"}]}
 
 
 @app.post("/api/v1/bookings/{bid}/ticket")

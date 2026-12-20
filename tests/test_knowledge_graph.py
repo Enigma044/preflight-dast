@@ -20,7 +20,7 @@ from preflight.recon.js_parser import add_js_to_map
 from preflight.recon.logs import add_logs_to_map, read_logs
 from preflight.recon.router_dump import RouterDumpError, load_router_dump, normalize_route
 from target import gen_data
-from target.app import app
+from target.app import FEATURE_ROUTES, app
 from target.store import PASSWORD, persona_password, victim_email
 
 ROOT = POLICY_PATH.parent.parent.parent
@@ -215,8 +215,10 @@ def test_routes_only_the_router_declares(graph):
 
 def test_every_target_route_is_in_the_graph_with_a_router_dump(graph):
     keys = {k.removeprefix("endpoint:") for k in graph.of_kind("endpoint")}
-    truth = {f"{m} {normalize_route(p)}" for m, p, _ in gen_data.flat_routes()}
+    unreleased = set(FEATURE_ROUTES)  # in the code, but not in the v1.0.0 build the dump describes
+    truth = {f"{m} {normalize_route(p)}" for m, p, _ in gen_data.flat_routes() if (m, p) not in unreleased}
     assert len(truth) > 30 and truth <= keys
+    assert not {f"{m} {normalize_route(p)}" for m, p in unreleased} & keys
 
 
 # ------------------------------------------------------------------------------- loaders

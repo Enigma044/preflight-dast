@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from preflight.discovery.invariant_schema import CheckPlan
+from preflight.recon.api_map import path_params
 
 from .client import ApiClient, Exchange, Inconclusive
 from .flow import Flow, Request
@@ -123,6 +124,12 @@ class CheckContext:
             if e["path"] == template:
                 for vals in e["examples"].values():
                     out += [v for v in vals if v not in out]
+        if not out:  # seen only in the bundle (a new release): use ids recorded for the same parameter
+            names = set(path_params(template))
+            for e in self.amap["endpoints"]:
+                for name, vals in e["examples"].items():
+                    if name in names:
+                        out += [v for v in vals if v not in out]
         return out[:limit]
 
     def send(self, req: Request, label: str, token: str | None = None, actor: str = ""):

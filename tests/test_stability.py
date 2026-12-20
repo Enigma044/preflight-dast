@@ -1132,6 +1132,7 @@ def test_gen_data_main_writes_inputs_the_run_can_use(tmp_path, monkeypatch, fres
 
     from preflight.recon.har_parser import load_steps
     from target import gen_data
+    from target.app import FEATURE_ROUTES
 
     monkeypatch.setattr(gen_data, "OUT", tmp_path / "data")
     gen_data.main()
@@ -1145,7 +1146,9 @@ def test_gen_data_main_writes_inputs_the_run_can_use(tmp_path, monkeypatch, fres
     assert len(load_steps(out / "journeys.har", skipped)) > 30 and skipped == []
     routes = json.loads(first["routes.json"])
     assert routes["version"] == "v1.0.0"
-    assert [(r["method"], r["path"], r["name"]) for r in routes["routes"]] == gen_data.flat_routes()
+    unreleased = set(FEATURE_ROUTES)  # routes of features v1.0.0 does not include
+    assert [(r["method"], r["path"], r["name"]) for r in routes["routes"]] == [
+        r for r in gen_data.flat_routes() if (r[0], r[1]) not in unreleased]
     gen_data.main()  # same seed, same logs and routes (the HAR's session tokens are random)
     assert {n: (out / n).read_bytes() for n in first} == first
 

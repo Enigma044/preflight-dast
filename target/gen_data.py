@@ -25,7 +25,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from . import bugs
-from .app import app
+from .app import FEATURE_ROUTES, app
 from .store import DEPLOY_TOKEN, PASSWORD, VICTIMS, mailbox_key, persona_password, victim_email, world
 
 OUT = Path(__file__).resolve().parent / "data"
@@ -256,9 +256,10 @@ def flat_routes(routes=None, prefix: str = "") -> list[tuple[str, str, str]]:
     return sorted(set(out))
 
 
-def router_dump(version: str = "v1.0.0") -> dict:
-    """The route table the deploy pipeline publishes for a build: what the router declares."""
-    routes = flat_routes()
+def router_dump(version: str = "v1.0.0", features: tuple[str, ...] = ()) -> dict:
+    """The route table the deploy pipeline publishes for a build: what the router declares. Routes of a
+    feature the build does not include are not in it."""
+    routes = [r for r in flat_routes() if FEATURE_ROUTES.get((r[0], r[1]), None) in (None, *features)]
     return {"version": version, "routes": [{"method": m, "path": p, "name": n} for m, p, n in routes]}
 
 

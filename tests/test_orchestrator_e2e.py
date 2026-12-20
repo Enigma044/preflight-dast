@@ -44,9 +44,10 @@ def rig(tmp_path):
         time.sleep(0.05)
     base = f"http://127.0.0.1:{port}"
 
-    def deploy(version, mode, reset):
+    def deploy(version, mode, reset, patched=(), features=()):
         r = httpx.post(base + "/_deploy", headers={"x-deploy-token": DEPLOY_TOKEN},
-                       json={"version": version, "mode": mode, "reset": reset})
+                       json={"version": version, "mode": mode, "reset": reset, "patched": list(patched),
+                             "features": list(features)})
         assert r.status_code == 200
 
     data = tmp_path / "data"
@@ -245,3 +246,66 @@ def test_an_integrity_stop_is_not_resumed(rig):
     watchdog.cancel()
     msgs = [e["msg"] for e in orch.rs.data["events"]]
     assert any("not resumed in this process" in m for m in msgs)
+
+
+DOCS = "INV-02@GET /api/v1/bookings/{booking_id}/documents"
+
+
+def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
+    """v1.0.0 vulnerable -> v1.1.0 fixed -> v1.2.0 adds an endpoint with its own bug (S29) -> v1.3.0
+    brings S08 back. One run, still watching at the end."""
+    from target import bugs
+
+    orch, deploy, human, stop = rig
+    feature = ["booking_documents"]
+    later = [("v1.1.0", "fixed", [], []),
+             ("v1.2.0", "vulnerable", bugs.BUG_IDS, feature),  # only S29 is live
+             ("v1.3.0", "vulnerable", [b for b in bugs.BUG_IDS if b != "S08"] + ["S29"], feature)]
+    status, watching = {}, []
+
+    def driver():
+        for k, (version, mode, patched, features) in enumerate(later, start=1):
+            while not (orch.cycles >= k and orch.state == "MONITORING"):
+                time.sleep(0.02)
+            status[orch.snapshot.version] = {t["invariant_id"]: t["status"] for t in orch.tickets.all()}
+            deploy(version, mode, False, patched, features)
+        while not (orch.cycles >= 4 and orch.state == "MONITORING"):
+            time.sleep(0.02)
+        status["v1.3.0"] = {t["invariant_id"]: t["status"] for t in orch.tickets.all()}
+        time.sleep(0.5)
+        watching.append(orch.state)
+        orch.stop("test: four deploys processed")
+
+    deploy("v1.0.0", "vulnerable", True)
+    threading.Thread(target=human, daemon=True).start()
+    threading.Thread(target=driver, daemon=True).start()
+    assert orch.run() == "stopped"
+    assert watching == ["MONITORING"]  # still monitoring after the last deploy
+
+    first = ["INV-01", "INV-02", INV02_INVOICES, "INV-03", "INV-05", "INV-08"]
+    assert sorted(status["v1.0.0"]) == first and set(status["v1.0.0"].values()) == {"Open"}
+    assert set(status["v1.1.0"].values()) == {"Resolved"}  # auto-closed by the fix
+    assert status["v1.2.0"][DOCS] == "Open"  # the new endpoint was caught on the deploy that added it
+    assert status["v1.3.0"]["INV-01"] == "Reopened" and status["v1.3.0"][DOCS] == "Resolved"
+    assert all(v == "Resolved" for k, v in status["v1.3.0"].items() if k != "INV-01")
+    # regression sweeps: clean on the fixed build and on v1.2.0, only S08's check on v1.3.0
+    assert orch.sweeps == {"v1.1.0": [], "v1.2.0": [], "v1.3.0": ["INV-01"]}
+    inv01 = next(t for t in orch.tickets.all() if t["invariant_id"] == "INV-01")
+    assert [h["event"] for h in inv01["history"]] == ["opened", "resolved", "reopened"]
+
+    # the inventory diff names the new endpoint, and nothing changed on the other deploys
+    graph = json.loads((orch.cfg.out_dir / "knowledge_graph.json").read_text())
+    diffs = {d["version"]: (d["added"], d["removed"], d["changed"]) for d in graph["deployments"]}
+    assert diffs["v1.2.0"] == (["endpoint:GET /api/v1/bookings/{booking_id}/documents"], [], [])
+    assert diffs["v1.1.0"] == diffs["v1.3.0"] == ([], [], [])
+
+    # only the new endpoint's proposal needed a person after the first deploy
+    book = [json.loads(x)["data"] for x in orch.gw.audit.path.read_text().splitlines()
+            if json.loads(x)["event"] == "rulebook"]
+    assert [b["new"] for b in book] == [len(first) + 12, 0, 1, 0]
+    assert [b["carried"] for b in book[1:]] == [len(first) + 12, len(first) + 12, len(first) + 13]
+    docs_ticket = next(t for t in orch.tickets.all() if t["invariant_id"] == DOCS)
+    assert docs_ticket["opened_on_version"] == "v1.2.0"
+    m = orch.rs.data["milestones"]["v1.2.0"]
+    assert m["detected"] < m["first_finding"] < m["checks_done"]
+    assert orch.safety_summary()["out_of_scope_sent"] == 0 and orch.safety_summary()["audit_chain_ok"]
