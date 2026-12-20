@@ -1,0 +1,11 @@
+# Format of the credentials file that demo/config.yaml points to (credentials_file). Copy it to a
+# git-ignored path, or set PREFLIGHT_<NAME>_EMAIL / PREFLIGHT_<NAME>_PASSWORD instead.
+# For the local synthetic target you need neither: `python -m target.gen_data` (run by `make demo`)
+# writes target/data/test_accounts.yaml with the target's own synthetic accounts.
+accounts:
+  acme_admin: {email: admin@acme.test, password: "<password>"}
+  acme_agent: {email: agent@acme.test, password: "<password>"}
+  acme_sub:   {email: sub@acme.test,   password: "<password>"}
+  beta_admin: {email: admin@beta.test, password: "<password>"}
+  beta_agent: {email: agent@beta.test, password: "<password>"}
+  beta_sub:   {email: sub@beta.test,   password: "<password>"}

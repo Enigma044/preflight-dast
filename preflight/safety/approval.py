@@ -25,6 +25,8 @@ from typing import Any
 
 import yaml
 
+from . import ceiling
+from .audit import AuditLog
 from .files import locked, read_file, replace_file
 
 _AGENT_LIKE = re.compile(r"^(agent|bot|preflight|system|auto|llm|orchestrator)", re.IGNORECASE)
@@ -35,6 +37,7 @@ _AGENT_WORDS = frozenset({"agent", "ai", "assistant", "auto", "automation", "bot
 _GENERIC_NAMES = frozenset({"admin", "anonymous", "approver", "human", "me", "n/a", "na", "nobody", "none",
                             "null", "operator", "root", "somebody", "test", "unknown", "user"})
 _CLOCK_SKEW_S = 5
+DEFAULT_TTL_S = 900
 STATE_CHANGING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
@@ -59,6 +62,25 @@ class ReservedRule:
     path_re: re.Pattern[str]
 
 
+_RESERVED_KEYS = frozenset({"approval_ttl_seconds", "state_changing_requires_approval", "reserved"})
+_RULE_KEYS = frozenset({"name", "methods", "path_regex"})
+_METHODS = frozenset({"GET", "HEAD", "OPTIONS", *STATE_CHANGING})
+
+
+def _rule(r: Any) -> ReservedRule:
+    if not isinstance(r, dict) or set(r) - _RULE_KEYS:
+        raise ValueError(f"a reserved rule may only have {sorted(_RULE_KEYS)}: {r!r}"[:200])
+    name, pattern, methods = r.get("name"), r.get("path_regex"), r.get("methods", sorted(STATE_CHANGING))
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("every reserved rule needs a name")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError(f"rule {name}: path_regex must be a non-empty string")
+    if (not isinstance(methods, list) or not methods
+            or not all(isinstance(m, str) and m.upper() in _METHODS for m in methods)):
+        raise ValueError(f"rule {name}: methods must be a non-empty list of HTTP methods")
+    return ReservedRule(name, frozenset(m.upper() for m in methods), re.compile(pattern, re.IGNORECASE))
+
+
 class ReservedActions:
     """Reserved-action policy loaded from YAML."""
 
@@ -72,19 +94,22 @@ class ReservedActions:
 
     @classmethod
     def from_raw(cls, raw: dict[str, Any]) -> ReservedActions:
-        rules = [
-            ReservedRule(
-                r["name"],
-                frozenset(m.upper() for m in r.get("methods", STATE_CHANGING)),
-                re.compile(r["path_regex"], re.IGNORECASE),
-            )
-            for r in raw.get("reserved", [])
-        ]
-        return cls(
-            rules,
-            int(raw.get("approval_ttl_seconds", 900)),
-            bool(raw.get("state_changing_requires_approval", False)),
-        )
+        """Build the policy, or raise ValueError. Anything that could make it hold less than it says
+        (no rules, a method list that is a string, a misspelt key) is refused, never guessed at."""
+        if not isinstance(raw, dict):
+            raise ValueError("must be a mapping")
+        if unknown := set(raw) - _RESERVED_KEYS:
+            raise ValueError(f"unknown settings: {sorted(map(str, unknown))}")
+        hold_all = raw.get("state_changing_requires_approval", False)
+        ttl = raw.get("approval_ttl_seconds", DEFAULT_TTL_S)
+        if not isinstance(hold_all, bool):
+            raise ValueError("state_changing_requires_approval must be true or false")
+        if not isinstance(ttl, int) or isinstance(ttl, bool):
+            raise ValueError("approval_ttl_seconds must be a whole number of seconds")
+        reserved = raw.get("reserved")
+        if not isinstance(reserved, list) or not (reserved or hold_all):
+            raise ValueError("reserved must be a non-empty list of rules")
+        return cls([_rule(r) for r in reserved], ttl, hold_all)
 
     def match(self, method: str, path: str) -> str | None:
         """Return the reserved-action name that applies, or None."""
@@ -98,12 +123,20 @@ class ReservedActions:
 
 
 class ApprovalQueue:
-    """File-backed queue so a human in another process can decide."""
+    """File-backed queue so a human in another process can decide.
 
-    def __init__(self, path: Path | str, ttl_s: int = 900, wall_clock=time.time):
+    Each decision goes onto the audit chain (``audit.jsonl`` next to the queue, unless ``audit`` is given)
+    the moment it is made, before it takes effect: a decision that cannot be recorded is not made."""
+
+    def __init__(self, path: Path | str, ttl_s: int | None = None, wall_clock=time.time,
+                 audit: AuditLog | None = None):
+        """``ttl_s`` is the configured lifetime (the gateway knows it). The UI and CLI leave it out and go by
+        the expiry each record carries, never longer than the hard ceiling allows any approval to live."""
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.ttl_s, self._clock = ttl_s, wall_clock
+        self._most_s = ttl_s if ttl_s is not None else ceiling.LIMITS_MAX["approval_ttl_s"]
+        self._audit = audit
 
     @staticmethod
     def fingerprint(method: str, url: str, params: Any, body: bytes,
@@ -127,7 +160,7 @@ class ApprovalQueue:
                 "id": "apr-" + uuid.uuid4().hex[:8], "status": "pending", "rule": rule,
                 "method": method.upper(), "url": url, "fingerprint": fp, "actor": actor,
                 "purpose": purpose, "created": self._clock(),
-                "expires": self._clock() + self.ttl_s, "decided_by": None,
+                "expires": self._clock() + (self.ttl_s or DEFAULT_TTL_S), "decided_by": None,
                 "decided": None, "reason": "", "consumed": False,
             }
             items[rec["id"]] = rec
@@ -177,6 +210,10 @@ class ApprovalQueue:
             if rec is None or rec["status"] != "pending" or not self._live(rec):
                 raise KeyError(f"no live pending approval {approval_id}")
             rec.update(status=status, decided_by=approver, decided=self._clock(), reason=reason)
+            (self._audit or AuditLog(self.path.parent / "audit.jsonl")).append(
+                "human_decision", action="approve" if status == "approved" else "deny",
+                approval_id=approval_id, by=approver, rule=rec["rule"], method=rec["method"], url=rec["url"],
+                reason=reason)
             self._save(items)
             return dict(rec)
 
@@ -184,7 +221,7 @@ class ApprovalQueue:
     def _live(self, rec: dict) -> bool:
         # The UI and CLI do not know the configured lifetime, so the record carries its own expiry.
         now = self._clock()
-        expires = min(rec.get("expires", math.inf), rec["created"] + self.ttl_s)
+        expires = min(rec.get("expires", math.inf), rec["created"] + self._most_s)
         return rec["created"] - _CLOCK_SKEW_S <= now <= expires
 
     def _usable(self, rec: dict | None, fp: str) -> bool:
@@ -216,7 +253,7 @@ class ApprovalQueue:
         # does not revive it), and keeping them made every approved request reread and rewrite them all.
         now = self._clock()
         items = {k: r for k, r in items.items() if not r.get("consumed")
-                 and now <= min(r.get("expires", math.inf), r["created"] + self.ttl_s) + _CLOCK_SKEW_S}
+                 and now <= min(r.get("expires", math.inf), r["created"] + self._most_s) + _CLOCK_SKEW_S}
         replace_file(self.path, json.dumps(items, indent=1))
 
     def _locked(self):

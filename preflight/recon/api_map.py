@@ -58,6 +58,18 @@ def normalize_js_template(path: str) -> str:
     return "/".join(out)
 
 
+def placeholder(value: Any) -> Any:
+    """A stand-in with the same JSON type as ``value``. The map keeps the shape of a request body, never
+    its values: a recorded login holds a real password, and the map is saved and sent to the LLM."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int | float):
+        return type(value)(0)
+    if isinstance(value, str):
+        return "0" if re.fullmatch(r"-?\d+(\.\d+)?", value) else "<string>"
+    return [] if isinstance(value, list) else {}
+
+
 def path_params(template: str) -> list[str]:
     return [m[1:-1] for m in _PARAM.findall(template)]
 
@@ -68,7 +80,7 @@ class Endpoint:
     path: str
     sources: set[str] = field(default_factory=set)  # har | js | logs
     query_params: dict[str, set[str]] = field(default_factory=dict)  # name -> example values
-    body_fields: dict[str, Any] = field(default_factory=dict)  # name -> example value
+    body_fields: dict[str, Any] = field(default_factory=dict)  # name -> placeholder of the same type
     response_fields: dict[str, set[str]] = field(default_factory=dict)  # role -> field names
     statuses: set[int] = field(default_factory=set)
     examples: dict[str, set[str]] = field(default_factory=dict)  # path param -> example ids

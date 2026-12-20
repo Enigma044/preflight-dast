@@ -133,6 +133,14 @@ class Orchestrator:
         person confirmed the first deploy's invariants in time, or no deploy came within
         ``monitor_timeout_s`` when that is set) or "paused" (a safety stop that was not released)."""
         snap: watcher.Snapshot | None = None
+        if self.gw.killswitch.is_engaged():
+            # A stop made before this process started belongs to an earlier run: nothing is sent, and the
+            # run starts again only after a named person has released it. (A stop during this run waits
+            # here for the release instead: see _await_release.)
+            self._to("PAUSED_SAFETY", f"the kill switch was already engaged at start "
+                                      f"({self.gw.killswitch.reason() or 'no reason given'}); release it "
+                                      "and start again")
+            return "paused"
         try:
             while True:
                 try:

@@ -39,7 +39,7 @@ def test_redaction():
         }
     )
     assert out["password"] == "[REDACTED]" and out["nested"]["api_key"] == "[REDACTED]"
-    assert out["nested"]["passport_no"] == "N123"  # not a secret
+    assert out["nested"]["passport_no"] == "[MASKED present: yes]"  # personal data: named, never copied
     assert "abcdef123456" not in out["note"]
     assert "hunter2" not in redact_text("user=a&password=hunter2")
     assert "s3cr3t" not in redact_url("http://127.0.0.1:8000/x?token=s3cr3t&q=1")

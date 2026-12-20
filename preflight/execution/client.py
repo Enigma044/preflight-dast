@@ -16,6 +16,8 @@ from typing import Any
 from preflight.safety.gateway import ApprovalRequired, Gateway, GatewayError
 from preflight.safety.redaction import redact_json, redact_text, redact_url
 
+APPROVAL_ROUNDS = 2  # human decisions one call may wait for: the first, and one re-filed approval
+
 
 class Inconclusive(Exception):
     """The check could not run to a verdict (setup failed, approval denied or timed out)."""
@@ -65,20 +67,22 @@ class ApiClient:
         url = self.base + path
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         approval_id = None
-        resp = None
         key = uuid.uuid4().hex  # one logical call reaches the target at most once
-        for _ in range(2):  # a second pass happens only after a human approved
+        for attempt in range(APPROVAL_ROUNDS + 1):
             try:
                 resp = self.gw.send(method, url, headers=headers, json_body=json, params=params,
-                                    actor="agent", purpose=purpose or label, approval_id=approval_id,
+                                    actor=actor or "agent", purpose=purpose or label, approval_id=approval_id,
                                     idempotency_key=key)
                 break
             except ApprovalRequired as held:
+                # Ask a human only if a send will follow to use the answer. A re-filed approval (the last
+                # one expired or was spent while the request waited) gets one more round, no more.
+                if attempt == APPROVAL_ROUNDS:
+                    raise Inconclusive(f"{label}: approval {held.approval_id} was filed again after "
+                                       f"{APPROVAL_ROUNDS} human decisions; not asking again") from None
                 approval_id = self._wait(held.approval_id, label)
             except GatewayError as exc:  # refused or failed; the gateway has already audited why
                 raise Inconclusive(str(exc)) from exc
-        if resp is None:
-            raise Inconclusive(f"{label}: approval did not release the request")
         return Exchange(label, actor, method.upper(), path, url, resp.status, json,
                         approval_id, resp.text, {k.lower(): v for k, v in resp.headers.items()})
 

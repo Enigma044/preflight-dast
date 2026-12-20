@@ -24,7 +24,7 @@ class Account:
     tenant: str  # label, e.g. "acme"
     role: str
     email: str
-    password: str
+    password: str = field(repr=False)  # from the vault; never printed
 
 
 @dataclass

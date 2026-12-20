@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from preflight.safety.files import locked, read_file, replace_file
+from preflight.safety.redaction import scrub
 
 MAX_EVENTS = 1000  # oldest settled events are dropped beyond this
 
@@ -47,7 +48,8 @@ class EventLog:
                 return None
             event = {"id": f"EV-{d['next']:05d}", "deploy_id": deploy_id, "version": version,
                      "source": source, "environment": environment, "commit": commit,
-                     "release_notes": release_notes, "changed_areas": list(changed_areas),
+                     # untrusted text from CI: secrets and card numbers are masked before it is stored
+                     "release_notes": scrub(release_notes), "changed_areas": list(changed_areas),
                      "received": time.time(), "state": "queued", "note": ""}
             d["next"] += 1
             d["events"].append(event)

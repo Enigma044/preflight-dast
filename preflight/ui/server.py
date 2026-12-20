@@ -21,6 +21,8 @@ from preflight.orchestrator.hooks import router as deploy_hooks
 from preflight.safety.approval import ApprovalQueue
 from preflight.safety.killswitch import KillSwitch
 
+from . import decisions
+
 STATIC = Path(__file__).parent / "static"
 app = FastAPI(title="Preflight control room", docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(deploy_hooks)  # POST /api/hooks/deploy (signed CI/CD deploy events)
@@ -94,7 +96,7 @@ def deny(approval_id: str, who: Who) -> dict[str, Any]:
 @app.post("/api/invariants/confirm")
 def confirm(who: Who) -> dict[str, Any]:
     try:
-        return {"confirmed": Rulebook(out_dir() / "rulebook.json").confirm_invariants(_human(who))}
+        return {"confirmed": decisions.confirm_invariants(Rulebook(out_dir() / "rulebook.json"), _human(who))}
     except PermissionError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -102,15 +104,25 @@ def confirm(who: Who) -> dict[str, Any]:
 @app.post("/api/invariants/{inv_id}/confirm")
 def confirm_one(inv_id: str, who: Who) -> dict[str, str]:
     try:
-        Rulebook(out_dir() / "rulebook.json").confirm_low_confidence(inv_id, _human(who))
+        decisions.confirm_low_confidence(Rulebook(out_dir() / "rulebook.json"), inv_id, _human(who))
     except (PermissionError, KeyError) as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"confirmed": inv_id}
 
 
+@app.post("/api/invariants/{inv_id}/reject")
+def reject_one(inv_id: str, who: Who) -> dict[str, str]:
+    try:
+        decisions.reject_invariant(Rulebook(out_dir() / "rulebook.json"), inv_id, _human(who))
+    except (PermissionError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"rejected": inv_id}
+
+
 @app.post("/api/kill")
 def kill(who: Who) -> dict[str, bool]:
-    KillSwitch(out_dir() / "KILL").engage(f"operator {_human(who)} pressed the kill switch", by=who.by)
+    by = _human(who)
+    KillSwitch(out_dir() / "KILL").engage(f"operator {by} pressed the kill switch", by=by)
     return {"engaged": True}
 
 

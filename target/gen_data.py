@@ -17,11 +17,13 @@ The mail sink and the fixture reset are test infrastructure: they appear in neit
 from __future__ import annotations
 
 import json
+import os
 import random
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import yaml
 from fastapi.testclient import TestClient
 
 from . import bugs
@@ -263,6 +265,26 @@ def router_dump(version: str = "v1.0.0", features: tuple[str, ...] = ()) -> dict
     return {"version": version, "routes": [{"method": m, "path": p, "name": n} for m, p, n in routes]}
 
 
+def write_test_accounts() -> Path:
+    """Hand the tester the credentials of the target's own synthetic accounts, as a test environment would.
+
+    Goes to ``target/data/test_accounts.yaml`` (git-ignored, owner-only), which preflight's vault reads.
+    The account name is ``<tenant>_<role>`` from the e-mail: ``admin@acme.test`` -> ``acme_admin``."""
+    OUT.mkdir(parents=True, exist_ok=True)
+    accounts = {}
+    for u in (world.users[f"u{i}"] for i in range(1, 7)):  # the six original accounts, not the personas
+        local, domain = u.email.split("@")
+        accounts[f"{domain.split('.')[0]}_{local}"] = {"email": u.email, "password": PASSWORD}
+    path = OUT / "test_accounts.yaml"
+    text = ("# Synthetic accounts of the local target, written by `python -m target.gen_data`. Git-ignored.\n"
+            + yaml.safe_dump({"accounts": accounts}, sort_keys=True))
+    path.unlink(missing_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return path
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     rnd = random.Random(20261119)
@@ -273,7 +295,9 @@ def main() -> None:
         (OUT / name).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     (OUT / "journeys.har").write_text(json.dumps(journeys(), indent=1), encoding="utf-8")
     (OUT / "routes.json").write_text(json.dumps(router_dump(), indent=1), encoding="utf-8")
-    print(f"wrote {len(recent)} (30d) and {len(full)} (90d) log lines, journeys.har and routes.json to {OUT}")
+    write_test_accounts()
+    print(f"wrote {len(recent)} (30d) and {len(full)} (90d) log lines, journeys.har, routes.json and "
+          f"test_accounts.yaml to {OUT}")
 
 
 if __name__ == "__main__":

@@ -220,3 +220,12 @@ def test_a_huge_chunked_body_with_no_length_is_cut_off_while_streaming(tmp_path,
     asyncio.run(app(scope, receive, send))
     assert sent[0]["status"] == 413 and not (tmp_path / "events.json").exists()
     assert len(pulled) <= 2, f"the app read {len(pulled)} chunks before refusing"
+
+
+def test_release_notes_are_masked_before_they_are_stored(tmp_path):
+    log = EventLog(tmp_path / "events.json")
+    notes = "deploy by ci; Authorization: Bearer abcdef0123456789abcdef; card 4111 1111 1111 1111"
+    log.add(deploy_id="ci-1", version="v1", source="webhook", release_notes=notes)
+    raw = (tmp_path / "events.json").read_text()
+    assert "abcdef0123456789abcdef" not in raw and "4111 1111 1111 1111" not in raw
+    assert "deploy by ci" in raw

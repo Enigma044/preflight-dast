@@ -4,10 +4,15 @@ Either one engages it. The gateway checks it before every send, so touching the 
 another terminal (or calling ``engage``) halts a run at the next request.
 
 Releasing is a human action (``human_release``); a test forbids agent code from calling it.
+
+A person engaging or releasing it is recorded on the audit chain (``audit.jsonl`` next to the flag) at
+that moment. Stopping never waits on the log: the switch engages even if the entry cannot be written.
+Releasing does: a release that cannot be recorded does not happen. The gateway records its own stops.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import threading
@@ -15,6 +20,7 @@ import time
 from pathlib import Path
 
 from .approval import require_human
+from .audit import AuditLog
 
 
 class KillSwitchEngaged(RuntimeError):
@@ -32,8 +38,18 @@ class KillSwitch:
     def path(self) -> Path:
         return self._path
 
-    def engage(self, reason: str, by: str = "system") -> None:
-        """Stop everything. The in-memory flag is set even if the file cannot be written."""
+    def engage(self, reason: str, by: str = "system", record: bool = True) -> None:
+        """Stop everything. The in-memory flag is set even if the file cannot be written. ``record=False``
+        is for the gateway, which puts its own stop on the chain."""
+        self._engage(reason, by)
+        if record:
+            with contextlib.suppress(OSError, TimeoutError, ValueError):
+                self._record("kill_engage", by=by, reason=reason)
+
+    def _record(self, action: str, **data: str) -> None:
+        AuditLog(self._path.parent / "audit.jsonl").append("human_decision", action=action, **data)
+
+    def _engage(self, reason: str, by: str) -> None:
         with self._lock:
             self._engaged = True
             self._reason = reason
@@ -72,7 +88,8 @@ class KillSwitch:
         """Clear the switch. Humans only (CLI or operator UI)."""
         if not by.strip():
             raise ValueError("a named human must release the kill switch")
-        require_human(by)
+        by = require_human(by)
+        self._record("kill_release", by=by, reason=self.reason())  # first: an unrecorded release is refused
         with self._lock:
             self._engaged = False
             self._reason = ""

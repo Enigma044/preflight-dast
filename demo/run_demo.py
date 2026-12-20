@@ -33,6 +33,7 @@ from preflight.discovery.rulebook import Rulebook  # noqa: E402
 from preflight.orchestrator.factory import build  # noqa: E402
 from preflight.safety.approval import ApprovalQueue  # noqa: E402
 from preflight.safety.errors import GatewayError  # noqa: E402
+from preflight.ui import decisions  # noqa: E402  (records each invariant decision on the audit chain)
 from target import gen_data  # noqa: E402
 from target.bugs import BUG_IDS  # noqa: E402
 from target.store import DEPLOY_TOKEN  # noqa: E402
@@ -76,9 +77,9 @@ def operator(out: Path, stop: threading.Event, counts: dict, pace: float = 0.0) 
     while not stop.is_set():
         if book.awaiting_confirmation():
             time.sleep(max(2.0, pace * 5))  # let the UI show the proposals first
-            ids = book.confirm_invariants(OPERATOR)
+            ids = decisions.confirm_invariants(book, OPERATOR)
             for low in book.low_confidence_queue():
-                book.confirm_low_confidence(low, OPERATOR)
+                decisions.confirm_low_confidence(book, low, OPERATOR)
                 ids.append(low + " (low confidence)")
             say("operator", f"confirmed invariants: {', '.join(ids)}")
         for rec in queue.pending():
