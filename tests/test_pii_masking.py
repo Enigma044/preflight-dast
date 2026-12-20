@@ -132,3 +132,11 @@ def test_the_key_cache_stays_bounded_and_correct_under_many_distinct_keys():
     assert len(redaction._kinds) <= redaction.KIND_CACHE_MAX
     assert redact_json({"passport_no": "P1234567", "password": "pw-123456", "status": "ok"}) == {
         "passport_no": PRESENT, "password": REDACTED, "status": "ok"}
+
+
+@pytest.mark.parametrize("header", ["X-Session", "X-Session-Id", "X-Auth-Signature", "X-Otp"])
+def test_a_credential_header_is_masked_even_where_the_target_echoes_it(policy, tmp_path, header):
+    secret = "hdr-secret-value-778899"
+    rig = Rig(policy, tmp_path, lambda r: httpx.Response(200, json={"seen": r.headers.get(header)}))
+    rig.gw.send("GET", f"{BASE}/api/v1/me", headers={header: secret})
+    assert secret not in rig.gw.audit.path.read_text()

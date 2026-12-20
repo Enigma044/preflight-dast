@@ -58,7 +58,7 @@ from .errors import (
 )
 from .killswitch import KillSwitch, KillSwitchEngaged
 from .limits import Channel, Limits, PolicyIntegrity, yaml_map
-from .redaction import learn, learn_json, redact_headers, redact_text, redact_url
+from .redaction import is_sensitive_key, learn, learn_json, redact_headers, redact_text, redact_url
 
 SAFETY_DIR = Path(__file__).resolve().parent
 _PKG = SAFETY_DIR.parent
@@ -528,8 +528,8 @@ class Gateway:
                     key, _, secret = pair.partition("=")
                     if key.strip().lower() not in _COOKIE_ATTRIBUTES:
                         learn(secret)
-            elif re.search(r"token|secret|key|csrf", name):
-                learn(value)
+            elif re.search(r"token|secret|key|csrf", name) or is_sensitive_key(name):
+                learn(value)  # masked in its own header already; learned so an echo is masked too
         with contextlib.suppress(ValueError, RecursionError):
             learn_json(json.loads(body))
 
