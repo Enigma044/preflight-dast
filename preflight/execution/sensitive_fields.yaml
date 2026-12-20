@@ -1,5 +1,8 @@
-# What counts as a sensitive field in a response. Matched on key names (case-insensitive regex).
-# Config, not code, so the team can review it.
+# What counts as a sensitive field. Matched on key names (case-insensitive regex, whole name).
+# Config, not code, so the team can review it. This is the ONE list: the INV-08 check reads the first two
+# sections, and the redactor (preflight/safety/redaction.py) masks the value of every key in all three
+# wherever it is stored or shown (audit log, tickets, evidence). It keeps the key and records only that a
+# value was present, so a leak stays provable without the leaked value being copied anywhere.
 always_sensitive:        # presence alone is a problem for callers who are not entitled to it
   - 'internal_.*'
   - '.*margin.*'
@@ -15,3 +18,12 @@ always_sensitive:        # presence alone is a problem for callers who are not e
   - 'dob'
 masked_when_present:     # allowed only if the value is masked (contains '*')
   - 'passport_no'
+personal_data:           # never needed in a log to prove a finding; not by itself a finding either
+  - 'passport.*'
+  - 'date_of_birth'
+  - 'birth_?date'
+  - '.*card_?(number|no)'
+  - '.*phone.*'
+  - 'mobile(_?(number|no))?'
+  - 'supplier_.*cost.*'
+  - 'net_cost'
