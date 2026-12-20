@@ -71,7 +71,7 @@ class ApiClient:
         for attempt in range(APPROVAL_ROUNDS + 1):
             try:
                 resp = self.gw.send(method, url, headers=headers, json_body=json, params=params,
-                                    actor="agent", purpose=purpose or label, approval_id=approval_id,
+                                    actor=actor or "agent", purpose=purpose or label, approval_id=approval_id,
                                     idempotency_key=key)
                 break
             except ApprovalRequired as held:
