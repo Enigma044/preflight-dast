@@ -158,7 +158,13 @@ class Orchestrator:
             self._to("PROPOSING", f"knowledge.yaml rules add {len(rules.accepted)} checks on other "
                                   f"endpoints; {len(rules.skipped)} rule matches left out (reasons in "
                                   "out/plan.json)")
-        self.rulebook.propose(proposal, prov)
+        changed = [tuple(n.removeprefix("endpoint:").split(" ", 1))
+                   for n in (self.graph.deployments[-1]["changed"] if self.graph else [])]
+        carried = self.rulebook.propose(proposal, prov, changed)
+        self.gw.audit.append("rulebook", **carried)
+        if carried["carried"]:
+            self._to("PROPOSING", f"{carried['carried']} earlier decisions carry over; "
+                                  f"{len(self.rulebook.awaiting_confirmation())} proposals need a person")
         self.rs.set(llm={"client": self.llm.name, **prov},
                     invariants=[{**v["invariant"], "status": v["status"],
                                  "low_confidence": v["low_confidence"]}
