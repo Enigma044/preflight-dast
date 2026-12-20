@@ -58,3 +58,8 @@ LIMITS_MAX: Final = MappingProxyType({
     "max_url": 8192, "max_headers": 65536, "max_body": 1_048_576, "max_response": 8_388_608,
     "max_concurrency": 8, "approval_ttl_s": 3600,
 })
+
+# A plan approval (one human decision for the reserved requests of one check plan) never lives longer and
+# never covers more requests than this, whatever reserved_actions.yaml or the requesting code asks for.
+PLAN_APPROVAL_MAX_TTL_S: Final = 900
+PLAN_APPROVAL_MAX_BUDGET: Final = 12
