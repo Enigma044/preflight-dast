@@ -9,6 +9,8 @@ the safety gateway sees every request.
 from __future__ import annotations
 
 import re
+import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -445,6 +447,57 @@ def inv24_balance_floor(ctx: CheckContext, plan: CheckPlan, with_control: bool) 
                 balance_before=bal[1], balance_after=after[1] if after else None)
 
 
+# -- INV-25 a refund is paid once even when sent twice at the same moment --------------------------
+RACE_COPIES = 2  # exactly two: a bounded race test, never a load test
+
+
+def inv25_concurrent_refund(ctx: CheckContext, plan: CheckPlan, with_control: bool) -> CheckResult:
+    if not getattr(ctx.client, "plan_approvals", False):
+        # one approval per request means a person decides each copy separately, so they cannot leave together
+        raise Inconclusive("two copies leave together only under one plan approval; plan approvals are off")
+    idx = ctx.flow.find("POST", plan.endpoint)
+    proof: list[Exchange] = []
+    if with_control:  # one after the other, the second identical refund must be refused
+        req = ctx.flow.request_for(ctx.flow.prepare(idx, purpose=plan.invariant_id), idx)
+        first = ctx.send(req, "normal: refund once")
+        again = ctx.send(req, "normal: the same refund again, one after the other")
+        proof = [first, again]
+        if not (first.ok and not again.ok):
+            return _res(plan, False, False, [], "a repeated refund is not refused even one after the other "
+                        "(see no_double_refund), so a race cannot be told apart", control=proof)
+    req = ctx.flow.request_for(ctx.flow.prepare(idx, purpose=plan.invariant_id), idx)
+    # The gateway's rate limit spaces requests 1/rps apart once its burst is spent (0.2 s at 5/s), which is
+    # wider than a race window. Wait until it has a token for each copy, so both leave together and both
+    # are still counted against the limit.
+    rps = float(getattr(getattr(ctx.client.gw, "limits", None), "rps", 0) or 0)
+    if rps > 0:
+        time.sleep(min(RACE_COPIES / rps + 0.1, 5.0))
+    gate = threading.Barrier(RACE_COPIES)
+    results: list[Exchange | BaseException | None] = [None] * RACE_COPIES
+
+    def send(i: int) -> None:
+        try:
+            gate.wait(timeout=10)
+            results[i] = ctx.send(req, f"variation: identical refund {i + 1} of {RACE_COPIES}, sent together")
+        except BaseException as exc:  # handed back to the check's own thread below
+            results[i] = exc
+
+    workers = [threading.Thread(target=send, args=(i,), daemon=True) for i in range(RACE_COPIES)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(timeout=60)
+    for r in results:
+        if isinstance(r, BaseException):
+            raise r
+        if r is None:
+            raise Inconclusive("a copy of the refund did not finish")
+    paid = [r for r in results if isinstance(r, Exchange) and _same_outcome(ctx.flow.steps[idx].resp, r)]
+    amount = float(req.body[_amount_key(req.body)])
+    return _res(plan, len(paid) == RACE_COPIES, True if with_control else None, paid, control=proof,
+                kind="money", payouts=len(paid), money_delta_inr=amount if len(paid) > 1 else 0)
+
+
 REGISTRY = {
     "refund_bound": inv01_refund_bound,
     "tenant_isolation_read": inv02_tenant_isolation,
@@ -461,4 +514,5 @@ REGISTRY = {
     "single_use_discount": inv22_single_use_discount,
     "rebook_consistency": inv23_rebook_consistency,
     "balance_floor": inv24_balance_floor,
+    "concurrent_refund": inv25_concurrent_refund,
 }

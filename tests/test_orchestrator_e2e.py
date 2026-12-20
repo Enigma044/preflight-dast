@@ -313,9 +313,9 @@ def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
     # only the new endpoint's proposal needed a person after the first deploy
     book = [json.loads(x)["data"] for x in orch.gw.audit.path.read_text().splitlines()
             if json.loads(x)["event"] == "rulebook"]
-    # v1.0.0: 8 from the recorded LLM fixture + 20 knowledge.yaml instances. Issue 6 added 10 of them:
-    # INV-18..24 (7), INV-06 on ticket, and INV-07 (another agency) on the new coupon and rebook routes.
-    proposed = 28
+    # v1.0.0: 8 from the recorded LLM fixture + 21 knowledge.yaml instances. Issue 6 added 11 of them:
+    # INV-18..25 (8), INV-06 on ticket, and INV-07 (another agency) on the new coupon and rebook routes.
+    proposed = 29
     assert [b["new"] for b in book] == [proposed, 0, 1, 0]
     assert [b["carried"] for b in book[1:]] == [proposed, proposed, proposed + 1]
     docs_ticket = next(t for t in orch.tickets.all() if t["invariant_id"] == DOCS)

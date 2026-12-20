@@ -89,3 +89,22 @@ def test_the_gateway_files_it_with_its_own_rules(ctx):
     rec = ctx.client.gw.request_plan_approval(plan="INV-05", **req)
     assert rec["status"] == "pending" and rec["binding"]["rules"] == ["cancellation", "payment", "refund"]
     assert rec["binding"]["budget"] == 8 and rec["binding"]["plan"] == "INV-05"
+
+
+def test_a_transition_check_budgets_one_flow_per_prerequisite_it_leaves_out(ctx):
+    two = plan("INV-06", "valid_transitions", "POST", BOOKING + "/refunds",
+               params={"related_endpoints": [BOOKING + "/pay", BOOKING + "/cancel"]})
+    one = plan("INV-06@POST " + BOOKING + "/ticket", "valid_transitions", "POST", BOOKING + "/ticket",
+               params={"related_endpoints": [BOOKING + "/pay"]})
+    # refund: pay, cancel and the refund are reserved. Trial 1: control (2 + 1), then each skip sends the
+    # other prerequisite and the refund (1 + 1) twice. Trial 2: the two skips again. 3 + 4 + 4 = 11
+    assert plan_request(ctx, two, trials=2)["budget"] == 11
+    # ticket: only pay is reserved. Trial 1: the control replays pay (1); leaving pay out sends nothing
+    # reserved. Trial 2: nothing reserved either
+    assert shape(plan_request(ctx, one, trials=2)) == ([("POST", BOOKING + "/pay")], ["agent@acme.test"], 1)
+
+
+def test_the_role_check_asks_only_for_the_lowest_role_and_the_admin_who_restores_it(ctx):
+    req = plan_request(ctx, plan("INV-18@PATCH /api/v1/users/{user_id}", "mass_assignment", "PATCH",
+                                 "/api/v1/users/{user_id}"), trials=2)
+    assert shape(req) == ([("PATCH", "/api/v1/users/{user_id}")], ["acme_admin", "acme_sub_agent"], 5)

@@ -6,7 +6,7 @@ import time
 from preflight.discovery.rulebook import Rulebook
 from preflight.safety.approval import PlanApprovals
 from preflight.safety.audit import AuditLog
-from tests.test_orchestrator_e2e import INV02_INVOICES, rig, stop_after  # noqa: F401 (rig is a fixture)
+from tests.test_orchestrator_e2e import FIRST_DEPLOY, rig, stop_after  # noqa: F401 (rig is a fixture)
 
 
 def test_plan_approvals_run_the_whole_loop_with_far_fewer_clicks(rig):  # noqa: F811
@@ -37,8 +37,9 @@ def test_plan_approvals_run_the_whole_loop_with_far_fewer_clicks(rig):  # noqa: 
     assert orch.run() == "stopped"
 
     tickets = orch.tickets.all()
-    assert sorted(t["invariant_id"] for t in tickets) == ["INV-01", "INV-02", INV02_INVOICES, "INV-03",
-                                                          "INV-05", "INV-08"]
+    # the S33 race check runs too, but on this fully vulnerable build S09 already pays a repeat one after the
+    # other, so it cannot tell a race apart and opens no ticket
+    assert sorted(t["invariant_id"] for t in tickets) == FIRST_DEPLOY
     assert all(t["status"] == "Resolved" for t in tickets)
     saf = orch.safety_summary()
     assert saf["held_for_approval"] == 0 and saf["approvals_used"] == 0  # nothing needed a single click

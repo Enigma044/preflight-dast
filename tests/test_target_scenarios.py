@@ -120,4 +120,32 @@ def test_the_logic_bugs_are_scenarios_not_scored_seeds(client):
     assert set(bugs.LOGIC_BUG_IDS) <= set(bugs.SCENARIO_BUG_IDS)
     assert not set(bugs.LOGIC_BUG_IDS) & set(bugs.BUG_IDS)  # recall on seeds/seeds.yaml is unchanged
     deploy(client, "vulnerable", patched=bugs.BUG_IDS + bugs.LOGIC_BUG_IDS)
-    assert not any(LOGIC[b](client) for b in LOGIC)
+    assert not any(LOGIC[b](client) for b in LOGIC) and not s33(client)
+
+
+def s33(c) -> bool:
+    """Two identical full refunds of a paid, cancelled booking, sent at the same moment, are both paid."""
+    import asyncio
+
+    import httpx
+
+    b, h = paid_booking(c)
+    admin = H(c, "admin")
+    assert c.post(f"/api/v1/bookings/{b['id']}/cancel", headers=admin).status_code == 200
+
+    async def both():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as ac:
+            return await asyncio.gather(*[ac.post(f"/api/v1/bookings/{b['id']}/refunds", headers=admin,
+                                                  json={"amount": b["total_amount"]}) for _ in range(2)])
+
+    return [r.status_code for r in asyncio.run(both())] == [200, 200]
+
+
+def test_s33_is_a_race_only_where_planted(client):
+    # S09 patched throughout, so a repeat is refused one after the other and only the race can pay twice
+    deploy(client, "vulnerable", patched=["S09"])
+    assert s33(client) is True
+    deploy(client, "vulnerable", patched=["S09", "S33"])
+    assert s33(client) is False
+    deploy(client, "fixed")
+    assert s33(client) is False

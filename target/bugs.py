@@ -16,8 +16,8 @@ BUG_IDS = [f"S{i:02d}" for i in range(1, 29)]  # S21-S28: identity, see target/i
 SCENARIO_BUG_IDS = ["S29"]  # S29: cross-tenant read of a booking's documents (feature booking_documents)
 # Business-logic examples from the brief, planted after the 28 (public ground truth: bench/scenarios.yaml):
 # S30 coupon applied twice to one booking, S31 payment kept refundable after a rebook, S32 wallet payout
-# beyond the balance.
-LOGIC_BUG_IDS = ["S30", "S31", "S32"]
+# beyond the balance, S33 two identical refunds sent together are both paid (a race between check and write).
+LOGIC_BUG_IDS = ["S30", "S31", "S32", "S33"]
 SCENARIO_BUG_IDS += LOGIC_BUG_IDS
 FEATURES = {
     "booking_documents": "GET /api/v1/bookings/{bid}/documents, released in v1.2.0",

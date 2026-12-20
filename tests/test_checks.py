@@ -251,3 +251,179 @@ def test_a_check_still_works_after_the_cached_logins_expire(harness, inv):
     world.clock_offset += CONFIG.session_ttl + 1  # every cached session is now expired on the target
     v = verify(ctx, plans[inv])
     assert v.status == VULNERABLE[inv], (inv, v.status, v.reason)
+
+
+# -- INV-25: the double-submit race (S33), run the way the demo runs it: one plan approval per check --------
+RACE = "INV-25@POST /api/v1/bookings/{booking_id}/refunds"
+
+
+@pytest.fixture
+def plan_approved(harness):
+    base, ctx, plans, gw = harness
+    ctx.client.plan_approvals = True
+    stop = threading.Event()
+
+    def person():  # approves each check plan once; never a single request
+        while not stop.is_set():
+            for rec in gw.plan_approvals.pending():
+                gw.plan_approvals.approve(rec["id"], "test-operator")
+            time.sleep(0.02)
+
+    threading.Thread(target=person, daemon=True).start()
+    race = CheckPlan(invariant_id=RACE, check="concurrent_refund", method="POST",
+                     endpoint="/api/v1/bookings/{booking_id}/refunds")
+    yield base, ctx, race, gw
+    stop.set()
+    ctx.client.plan_approvals = False
+
+
+def _together(gw):
+    entries = [json.loads(x) for x in gw.audit.path.read_text().splitlines()]
+    return [e["data"] for e in entries
+            if e["event"] == "request" and "sent together" in e["data"].get("purpose", "")]
+
+
+def test_the_race_is_found_when_only_the_race_is_planted(plan_approved):
+    base, ctx, race, gw = plan_approved
+    deploy(base, "vulnerable", patched=["S09"])  # one-after-the-other repeats are refused; the race is live
+    held = gw.stats["held"]
+    v = verify(ctx, race)
+    assert v.status == "finding", v.reason
+    assert v.finding.impact["payouts"] == 2 and len(v.finding.proof) == 4  # both copies, both trials
+    assert len(_together(gw)) == 4  # exactly 2 copies per trial, never more
+    assert gw.stats["held"] == held  # both copies were covered by the one plan approval
+
+
+@pytest.mark.parametrize("patched", [["S09", "S33"], None])
+def test_the_race_check_is_clean_without_the_race(plan_approved, patched):
+    base, ctx, race, gw = plan_approved
+    if patched is None:
+        deploy(base, "fixed")
+    else:
+        deploy(base, "vulnerable", patched=patched)
+    v = verify(ctx, race)
+    assert v.status == "clean", v.reason
+
+
+def test_the_race_is_not_claimed_when_repeats_are_already_paid(plan_approved):
+    """In the fully vulnerable build S09 pays a repeat even one after the other. Both copies would be paid
+    without any race, so the check says it cannot tell (no_double_refund already reports the flaw)."""
+    base, ctx, race, gw = plan_approved
+    deploy(base, "vulnerable")
+    v = verify(ctx, race)
+    assert v.status == "inconclusive" and "control failed" in v.reason
+    assert _together(gw) == []  # the race itself was never sent
+
+
+def test_the_race_check_needs_plan_approvals(harness):
+    base, ctx, plans, gw = harness
+    deploy(base, "vulnerable", patched=["S09"])
+    race = CheckPlan(invariant_id=RACE, check="concurrent_refund", method="POST",
+                     endpoint="/api/v1/bookings/{booking_id}/refunds")
+    v = verify(ctx, race)
+    assert v.status == "inconclusive" and "plan approvals are off" in v.reason
+
+
+def test_the_race_is_found_at_the_real_rate_limit(live, api_map_dict, tmp_path):
+    """The demo's gateway sends 5 requests a second (burst 10). The setup spends the burst, so without
+    waiting for the limiter the two copies left 0.2 s apart, wider than the race window, and the race was
+    missed. Both copies must still leave together, and both still count against the limit."""
+    d, base = live
+    slow = tmp_path / "limits.yaml"
+    text = (d / "limits.yaml").read_text()
+    text = text.replace("requests_per_second: 500", "requests_per_second: 5")
+    slow.write_text(text.replace("burst: 500", "burst: 10"))
+    gw = Gateway(out_dir=tmp_path / "out", scope_path=d / "scope.yaml", limits_path=slow,
+                 reserved_path=d / "reserved_actions.yaml")
+    assert gw.limits.rps == 5
+    stop = threading.Event()
+
+    def person():
+        while not stop.is_set():
+            for rec in gw.plan_approvals.pending():
+                gw.plan_approvals.approve(rec["id"], "test-operator")
+            time.sleep(0.02)
+
+    threading.Thread(target=person, daemon=True).start()
+    try:
+        client = ApiClient(gw, base, approval_wait_s=20, plan_approvals=True)
+        accounts = [Account(f"{t}_{r}", t, r, f"{e}@{t}.test", PASSWORD) for t in ("acme", "beta")
+                    for r, e in (("admin", "admin"), ("agent", "agent"), ("sub_agent", "sub"))]
+        ctx = CheckContext(client, Flow(client, load_steps(d / "j.har")), accounts, api_map_dict)
+        deploy(base, "vulnerable", patched=["S09"])
+        race = CheckPlan(invariant_id=RACE, check="concurrent_refund", method="POST",
+                         endpoint="/api/v1/bookings/{booking_id}/refunds")
+        v = verify(ctx, race)
+        assert v.status == "finding", v.reason
+        ts = [e["ts"] for e in map(json.loads, gw.audit.path.read_text().splitlines())
+              if e["event"] == "request" and "sent together" in e["data"].get("purpose", "")]
+        pairs = list(zip(ts[::2], ts[1::2], strict=True))
+        assert len(pairs) == 2 and all(abs(a - b) < 0.05 for a, b in pairs), pairs  # each pair within 50 ms
+    finally:
+        stop.set()
+        gw.close()
+
+
+def test_a_prerequisite_that_creates_an_id_is_never_left_out(tmp_path):
+    """Leaving out the step that creates the booking would replay the recorded id, which on a live system
+    can name someone else's booking. Only state steps (pay, cancel) may be left out."""
+    (tmp_path / "j.har").write_text(json.dumps(gen_data.journeys()))
+    flow = Flow(None, load_steps(tmp_path / "j.har"))
+    refund = flow.find("POST", "/api/v1/bookings/{booking_id}/refunds")
+    assert flow.skippable(refund, ("POST", "/api/v1/bookings/{booking_id}/cancel"))
+    assert flow.skippable(refund, ("POST", "/api/v1/bookings/{booking_id}/pay"))
+    assert not flow.skippable(refund, ("POST", "/api/v1/bookings"))  # creates the booking id
+    assert not flow.skippable(refund, ("POST", "/api/v1/holds"))  # creates the hold id the booking uses
+    assert not flow.skippable(refund, ("POST", "/api/v1/wallet/payouts"))  # not a prerequisite at all
+
+
+# -- an app that accepts the request but keeps the business state safe is NOT a finding ----------------
+def _clamping_ctx(step_body, step_resp, path, replies):
+    """A stand-in for a target that answers 200 but clamps the value (pax 0 priced as 1 passenger, a payout
+    cut to the balance). ``replies`` maps (method, path) to the JSON it answers."""
+    from types import SimpleNamespace
+
+    from preflight.execution.client import Exchange
+    from preflight.execution.flow import Request
+
+    def answer(method, p, label, body=None):
+        return Exchange(label, "a", method, p, "http://127.0.0.1:8000" + p, 200, body,
+                        raw=json.dumps(replies[(method, p)](body)))
+
+    step = SimpleNamespace(body=step_body, resp=step_resp, session="s", template=path)
+    flow = SimpleNamespace(find=lambda m, t: 0, steps=[step], prepare=lambda *a, **k: None,
+                           request_for=lambda run, i: Request("s", "tok", "POST", path, dict(step_body), path,
+                                                              "T1"))
+    return SimpleNamespace(flow=flow, client=SimpleNamespace(gw=None, plan_approvals=False),
+                           send=lambda req, label, **k: answer("POST", req.path, label, req.body),
+                           call=lambda m, p, **k: answer(m, p, k.get("label", "")))
+
+
+def test_a_zero_quantity_that_is_accepted_but_priced_as_one_is_not_a_finding():
+    from preflight.execution.checks import inv21_quantity_bounds
+
+    ctx = _clamping_ctx({"offer_id": 1, "nights": 1, "pax": 1}, {"hold_id": "H-1", "total_amount": 100.0},
+                        "/api/v1/holds",
+                        {("POST", "/api/v1/holds"): lambda b: {"hold_id": "H-2", "total_amount": 100.0}})
+    plan = CheckPlan(invariant_id="INV-21@POST /api/v1/holds", check="quantity_bounds", method="POST",
+                     endpoint="/api/v1/holds")
+    r = inv21_quantity_bounds(ctx, plan, True)
+    assert r.control_ok is True and r.violated is False  # 200 every time, but the price never went to 0
+
+
+def test_a_payout_that_is_accepted_but_cut_to_the_balance_is_not_a_finding():
+    from preflight.execution.checks import inv24_balance_floor
+
+    wallet = {"balance": 500.0}
+
+    def payout(body):  # pays out at most what is there
+        wallet["balance"] = max(0.0, wallet["balance"] - body["amount"])
+        return {"balance": wallet["balance"]}
+
+    ctx = _clamping_ctx({"amount": 1000.0}, {"balance": 249000.0}, "/api/v1/wallet/payouts",
+                        {("GET", "/api/v1/wallet"): lambda b: dict(wallet),
+                         ("POST", "/api/v1/wallet/payouts"): payout})
+    plan = CheckPlan(invariant_id="INV-24@POST /api/v1/wallet/payouts", check="balance_floor", method="POST",
+                     endpoint="/api/v1/wallet/payouts")
+    r = inv24_balance_floor(ctx, plan, True)
+    assert r.violated is False and wallet["balance"] == 0.0  # accepted (200), yet never below zero

@@ -16,7 +16,7 @@ InvariantKind = Literal[
     "refund_bound", "tenant_isolation_read", "role_boundary", "price_integrity",
     "no_double_refund", "valid_transitions", "ownership_modify", "no_sensitive_exposure",
     "mass_assignment", "client_price_override", "client_markup_override", "quantity_bounds",
-    "single_use_discount", "rebook_consistency", "balance_floor",
+    "single_use_discount", "rebook_consistency", "balance_floor", "concurrent_refund",
 ]
 
 # id -> (kind, one-line statement); keep in step with specs/invariants.md
@@ -37,6 +37,7 @@ CATALOGUE: dict[str, tuple[str, str]] = {
     "INV-22": ("single_use_discount", "a discount code applies once to a booking"),
     "INV-23": ("rebook_consistency", "a rebooked payment is held by one booking, not two"),
     "INV-24": ("balance_floor", "a payout never takes the wallet balance below zero"),
+    "INV-25": ("concurrent_refund", "a refund is paid once even when sent twice at the same moment"),
 }
 
 # kind -> parameter names a proposal or plan may set (anything else is rejected)
@@ -56,6 +57,7 @@ ALLOWED_PARAMS: dict[str, set[str]] = {
     "single_use_discount": set(),
     "rebook_consistency": set(),
     "balance_floor": set(),
+    "concurrent_refund": set(),
 }
 
 HTTP_METHOD = r"^(GET|POST|PUT|PATCH|DELETE)$"

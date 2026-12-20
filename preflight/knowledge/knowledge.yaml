@@ -77,3 +77,5 @@ applicability:
     - {methods: [POST], path: '/(rebook|reschedule)$'}
   INV-24:
     - {methods: [POST], path: '/(payouts?|withdrawals?)$'}
+  INV-25:
+    - {steps: [booking_lifecycle.refund]}

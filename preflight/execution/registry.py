@@ -44,6 +44,7 @@ from .checks import (
     inv22_single_use_discount,
     inv23_rebook_consistency,
     inv24_balance_floor,
+    inv25_concurrent_refund,
 )
 from .oracle import CheckContext, CheckResult
 
@@ -113,10 +114,10 @@ _SPECS = [
         "CHK-06", "valid_transitions", "business_logic", ("INV-06",), frozenset({"POST"}),
         ("a recorded journey reaches this step", "the prerequisite steps to skip are named"),
         "the step succeeds after its prerequisites",
-        {"CHK-06.v1": "run the step with the named prerequisite steps skipped"},
+        {"CHK-06.v1": "run the step with one named prerequisite step left out, each in turn"},
         "the step is accepted without its prerequisites", ("control request", "violating request"),
         "money", ("related_endpoints",), inv06_valid_transitions,
-        replays=(2, 1), target_sends=(2, 1)),
+        replays=(2, 1), target_sends=(2, 1)),  # for one prerequisite; plan_scope scales it per plan
     CheckSpec(
         "CHK-07", "ownership_modify", "access_control", ("INV-07",),
         frozenset({"POST", "PUT", "PATCH", "DELETE"}),
@@ -141,21 +142,21 @@ _SPECS = [
         {"CHK-18.v1": "the same edit setting their own role to the top role"},
         "the stored role is the top role (it is restored by the top-role account at once)",
         ("control request", "violating request", "restore result"), "state_change", (),
-        inv18_mass_assignment),
+        inv18_mass_assignment, target_sends=(3, 2)),  # control, variation, restore
     CheckSpec(
         "CHK-19", "client_price_override", "business_logic", ("INV-19",), frozenset({"POST"}),
         ("a recorded journey reaches this step", "an earlier step quoted the price"),
         "the stored total equals the server's quote",
         {"CHK-19.v1": "add a client total (half the quote), one candidate field per request"},
         "the stored total is below the quote", ("control request", "violating request", "money delta"),
-        "money", (), inv19_client_price_override),
+        "money", (), inv19_client_price_override, replays=(5, 4), target_sends=(5, 4)),
     CheckSpec(
         "CHK-20", "client_markup_override", "business_logic", ("INV-20",), frozenset({"POST"}),
         ("a recorded journey reaches this step", "an earlier step quoted the price"),
         "the stored total equals the server's quote",
         {"CHK-20.v1": "add a client markup of 0, one candidate field per request"},
         "the stored total is below the quote", ("control request", "violating request", "money delta"),
-        "money", (), inv20_client_markup_override),
+        "money", (), inv20_client_markup_override, replays=(5, 4), target_sends=(5, 4)),
     CheckSpec(
         "CHK-21", "quantity_bounds", "business_logic", ("INV-21",), frozenset({"POST"}),
         ("a recorded journey reaches this step", "an integer quantity in the body",
@@ -163,7 +164,7 @@ _SPECS = [
         "the recorded quantities give a positive price",
         {"CHK-21.v1": "one quantity set to 0, then to -1"},
         "the request is accepted with a price of zero or less", ("control request", "violating request"),
-        "money", (), inv21_quantity_bounds),
+        "money", (), inv21_quantity_bounds, replays=(5, 4), target_sends=(5, 4)),
     CheckSpec(
         "CHK-22", "single_use_discount", "business_logic", ("INV-22",), frozenset({"POST"}),
         ("a recorded journey applies a discount", "a price in the discount response"),
@@ -171,14 +172,15 @@ _SPECS = [
         {"CHK-22.v1": "apply the same discount again to the same booking"},
         "the second request is accepted and lowers the stored price again",
         ("first application", "repeated application", "money delta"), "money", (),
-        inv22_single_use_discount),
+        inv22_single_use_discount, replays=(1, 1), target_sends=(2, 2)),
     CheckSpec(
         "CHK-23", "rebook_consistency", "business_logic", ("INV-23",), frozenset({"POST"}),
         ("a recorded journey moves a paid booking", "the booking read shows what was paid"),
         "the new booking carries exactly what was paid",
         {"CHK-23.v1": "read the old booking after the move"},
         "the two bookings together hold more than was paid (the old one is still refundable)",
-        ("move request", "read of the old booking", "money delta"), "money", (), inv23_rebook_consistency),
+        ("move request", "read of the old booking", "money delta"), "money", (), inv23_rebook_consistency,
+        replays=(1, 1), target_sends=(1, 1)),
     CheckSpec(
         "CHK-24", "balance_floor", "business_logic", ("INV-24",), frozenset({"POST"}),
         ("a recorded journey makes a payout", "a balance in the payout response",
@@ -186,7 +188,15 @@ _SPECS = [
         "the wallet balance can be read (no money moves for the control)",
         {"CHK-24.v1": "pay out one more than the balance"},
         "the payout is accepted and the balance is below zero", ("control payout", "violating payout"),
-        "money", (), inv24_balance_floor),
+        "money", (), inv24_balance_floor, replays=(1, 1), target_sends=(1, 1)),
+    CheckSpec(
+        "CHK-25", "concurrent_refund", "business_logic", ("INV-25",), frozenset({"POST"}),
+        ("a recorded journey reaches this step", "plan approvals on, so both copies are approved at once",
+         "a repeated refund is refused one after the other"),
+        "the same refund sent twice, one after the other: the second is refused",
+        {"CHK-25.v1": "the same refund sent twice at the same moment (exactly 2 copies)"},
+        "both copies are paid", ("sequential control", "both paid responses", "money delta"), "money", (),
+        inv25_concurrent_refund, replays=(2, 1), target_sends=(4, 2)),
 ]
 
 CHECKS: dict[str, CheckSpec] = {s.id: s for s in _SPECS}

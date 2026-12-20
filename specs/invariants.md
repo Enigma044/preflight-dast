@@ -1,4 +1,4 @@
-# Preflight — Invariants (15 property checks; INV-09..17 reserved)
+# Preflight — Invariants (16 property checks; INV-09..17 reserved)
 
 Each check asserts a business invariant on our own synthetic target, inside the scope allowlist, through
 the safety gateway. Shape: run a normal flow (must pass), make one controlled variation, and assert the
@@ -114,8 +114,14 @@ Review and reword these in your own voice — each member should be able to expl
 - Variation: pay out one rupee more than the balance (a balance below zero counts as zero, so a re-run asks for 1).
 - Expected (safe): rejected (400). A payout accepted with a balance below zero is the finding. Planted as S32. Payouts and rebooks are reserved actions and need approval.
 
-Not yet planted: the double-submit refund race. It needs two identical refunds approved and sent at the same moment, which waits on plan-level approval (Issue 4 Part B).
+## INV-25 · A refund is paid once, even when sent twice at once (business logic — double-submit race)
+- Endpoint: `POST /api/v1/bookings/{booking_id}/refunds` (rule: the `refund` workflow step)
+- Invariant: two identical refunds that arrive together pay out once; the check and the write are one atomic step.
+- Normal flow (control): the same refund sent twice one after the other → the second is refused. If it is not, the flaw is a plain repeat (INV-05) and the race cannot be told apart, so the check reports inconclusive instead of claiming it.
+- Variation: exactly 2 identical refunds sent at the same moment (a barrier releases both threads). Bounded: never more than 2, so it is not a load test.
+- Approval: runs only with plan approvals on, because both copies must be approved before either leaves; with one approval per request, a person would release them at different times.
+- Expected (safe): one paid, one refused. Both paid is the finding. Planted as S33 (the handler waits on a provider call between the checks and the write).
 
-Coverage: INV-01..08 and INV-18..24 cover the access-control, business-logic and data-exposure classes.
+Coverage: INV-01..08 and INV-18..25 cover the access-control, business-logic and data-exposure classes.
 INV-09..16 (identity, session, injection, server-side) and INV-17 (API inventory) are reserved for the next
 checks; `docs/BENCHMARKS.md` shows which seeded issues are found today.

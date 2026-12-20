@@ -7,6 +7,7 @@ nothing here touches the real network.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -416,6 +417,8 @@ async def refund(bid: str, body: RefundIn, user: User = Depends(current_user)):
     if (not vulnerable("S09") and b["refunded_total"] > 0  # S09: repeat refunds
             and b["refunded_total"] + body.amount > b["amount_paid"]):
         fail(400, "refunds would exceed amount paid")
+    if vulnerable("S33"):  # S33: a call to the payment provider between the checks and the write, so two
+        await asyncio.sleep(0.05)  # identical refunds sent together both pass the checks above
     b["refunded_total"] = round(b["refunded_total"] + body.amount, 2)
     rid = f"RF-{world.next('refund'):04d}"
     world.refunds.append(dict(id=rid, booking_id=bid, amount=body.amount, by=user.id))

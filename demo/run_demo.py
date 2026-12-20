@@ -2,7 +2,8 @@
 
 deploy v1.0.0 (vulnerable) -> detect -> map -> propose (recorded replay) -> human confirms ->
 checks -> verify twice with a control -> tickets -> deploy the fix v1.1.0 -> retest -> auto-close ->
-v1.2.0 adds an endpoint with a bug -> caught on that deploy -> v1.3.0 brings S08 back -> reopened.
+v1.2.0 adds an endpoint with a bug -> caught on that deploy -> v1.3.0 brings S08 back -> reopened, and
+adds a refund race (S33) -> caught by sending the same refund twice at once, under one plan approval.
 On the way, one deliberate out-of-scope request is refused, and the operator stops the run with the
 kill switch and releases it; the run resumes. The agent keeps watching until the demo stops it.
 
@@ -111,6 +112,7 @@ def wait_cycles(orch, n: int) -> None:
 
 
 FEATURE = ("booking_documents",)
+RACE_INSTANCE = "INV-25@POST /api/v1/bookings/{booking_id}/refunds"
 
 
 def developer(orch, delay: float) -> None:
@@ -125,8 +127,10 @@ def developer(orch, delay: float) -> None:
     say("developer", "v1.2.0 deployed: new GET /api/v1/bookings/{id}/documents (it has a planted bug)")
     wait_cycles(orch, 3)
     deploy("v1.3.0", "vulnerable", reset=False,
-           patched=tuple(b for b in BUG_IDS if b != "S08") + ("S29", *LOGIC_BUG_IDS), features=FEATURE)
-    say("developer", "v1.3.0 deployed: documents fixed, but a refactor brought S08 back")
+           patched=tuple(b for b in BUG_IDS if b != "S08") + ("S29", *(b for b in LOGIC_BUG_IDS if b != "S33")),
+           features=FEATURE)
+    say("developer", "v1.3.0 deployed: documents fixed, but a refactor brought S08 back and put a payment "
+        "provider call between the refund checks and the write (S33)")
     wait_cycles(orch, 4)
     orch.stop("demo: every scripted deploy was processed")
 
@@ -214,6 +218,7 @@ def main() -> int:
         false_positives = clean_build_findings(orch.sweeps, DEPLOYS)
         new_endpoint = [t["invariant_id"] for t in tickets if t["opened_on_version"] == "v1.2.0"]
         reopened = sorted(t["invariant_id"] for t in tickets if t["status"] == "Reopened")
+        new_on_v13 = sorted(t["invariant_id"] for t in tickets if t["opened_on_version"] == "v1.3.0")
         print("\n=== SCOREBOARD " + "=" * 52)
         print(f" result                         {result} in {elapsed:.0f}s (limit 300s)")
         if res["ground_truth"]:
@@ -223,6 +228,7 @@ def main() -> int:
         print(f" findings / tickets resolved    {len(tickets)} / {resolved}")
         print(f" new endpoint caught on v1.2.0  {', '.join(new_endpoint) or 'NO'}")
         print(f" regression reopened on v1.3.0  {', '.join(reopened) or 'NO'} (open until the next fix)")
+        print(f" new race caught on v1.3.0      {', '.join(new_on_v13) or 'NO'}")
         print(f" false positives (fixed build)  {false_positives}")
         print(f" deploy -> first proof          {res['deploy_to_first_proof_s']} s")
         print(f" requests sent / held           {saf['requests_sent']} / {saf['held_for_approval']}"
@@ -237,10 +243,11 @@ def main() -> int:
         report = "docs/BENCHMARKS.md" if res["ground_truth"] else "docs/BENCHMARKS.md (committed; not rewritten)"
         print(f" tickets: out/tickets/*.md  | report: {report}  | audit: out/audit.jsonl")
         print(" metrics: out/metrics.json   | compare runs: make bench-perf")
-        # expected end state: the new endpoint's bug was caught on v1.2.0 and fixed on v1.3.0, and only
-        # the S08 refund check is open again, because v1.3.0 brought that bug back
+        # expected end state: the new endpoint's bug was caught on v1.2.0 and fixed on v1.3.0; the S08 refund
+        # check is open again and the S33 race is newly open, because v1.3.0 brought both in
         ok = (result == "stopped" and bool(new_endpoint) and reopened == ["INV-01"]
-              and resolved == len(tickets) - 1 and saf["out_of_scope_sent"] == 0
+              and new_on_v13 == [RACE_INSTANCE] and resolved == len(tickets) - 2
+              and saf["out_of_scope_sent"] == 0
               and shown.get("out_of_scope", "").startswith("refused") and saf["audit_chain_ok"]
               and false_positives == 0 and (args.manual or "kill" in shown) and elapsed < 300
               and (args.manual or saf["approval_clicks"] < saf["reserved_sent"]))

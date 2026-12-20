@@ -1,5 +1,5 @@
 # Public ground truth for the scenarios planted in target code after the 28 (target/bugs.py SCENARIO_BUG_IDS):
-# the event scenario S29 and the business-logic examples from the brief, S30-S32.
+# the event scenario S29 and the business-logic examples from the brief, S30-S33.
 # Same schema as the private seeds/seeds.yaml. These count for precision and are reported on their own;
 # recall stays measured on the private seeds only.
 seeds:
@@ -27,3 +27,9 @@ seeds:
     method: POST
     endpoint: /api/v1/wallet/payouts
     kinds: [balance_floor]
+  - id: S33
+    class: business_logic
+    title: Two identical refunds sent at the same moment are both paid (race between check and write)
+    method: POST
+    endpoint: /api/v1/bookings/{bid}/refunds
+    kinds: [concurrent_refund]
