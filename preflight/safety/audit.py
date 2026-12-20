@@ -8,6 +8,10 @@ The chain alone cannot show that its end was cut off, so the newest ``seq`` and 
 ``<name>.head`` next to the log, and a running process can pass its own ``head`` to ``verify``. Someone who
 can rewrite both files can still forge a whole log between runs; that needs a signing key or a remote copy.
 
+More than one process may append (the gateway, and the control room or a CLI recording a human decision).
+Each append holds an operating-system lock on ``<name>.lock`` and, if the file grew since this process last
+wrote, continues from the entry now at its end, so the chain stays one chain.
+
 Each entry reaches the file in one ``write`` call and is synced to disk before ``append`` returns, so a
 request is in the log before it is sent, even across a power cut. A process killed during that call can
 still leave a partial last line with no newline. ``set_aside_torn_tail`` moves only that line to
@@ -17,6 +21,7 @@ already recorded counts as tampering.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -27,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .files import replace_file
+from .files import locked, replace_file
 from .redaction import REDACTED, redact_headers, redact_json, redact_text, redact_url
 
 __all__ = ["GENESIS", "REDACTED", "AuditLog", "ChainReader", "Head", "Verification", "redact_headers",
@@ -116,6 +121,8 @@ class AuditLog:
         self._clock = wall_clock
         self._lock = threading.Lock()
         self._head_path = self._head_file(self.path)
+        self._lock_path = self.path.with_name(self.path.name + ".lock")
+        self._size = self._file_size()
         self._seq, self._prev = self._resume()
 
     @staticmethod
@@ -141,24 +148,38 @@ class AuditLog:
                 if line.strip():
                     yield json.loads(line)
 
+    def _file_size(self) -> int:
+        try:
+            return self.path.stat().st_size
+        except FileNotFoundError:
+            return 0
+
     def _resume(self) -> tuple[int, str]:
-        if not self.path.exists():
-            return 0, GENESIS
-        last = None
-        with self.path.open(encoding="utf-8") as fh:
-            for line in fh:
-                if line.strip():
-                    last = line
-        if last is None:
-            return 0, GENESIS
-        rec = json.loads(last)
-        return rec["seq"], rec["hash"]
+        """The newest entry on disk, read from the end of the file (the log can be very large)."""
+        with contextlib.suppress(FileNotFoundError), self.path.open("rb") as fh:
+            end = fh.seek(0, os.SEEK_END)
+            tail, cut = b"", end
+            while cut > 0:
+                step = min(64 * 1024, cut)
+                fh.seek(cut - step)
+                tail = fh.read(step) + tail
+                cut -= step
+                if tail.strip() and b"\n" in tail.rstrip():
+                    break
+            lines = tail.strip().splitlines()
+            if lines:
+                rec = json.loads(lines[-1])
+                return rec["seq"], rec["hash"]
+        return 0, GENESIS
 
     def append(self, event: str, **data: Any) -> dict[str, Any]:
-        with self._lock:
+        # normalise to plain JSON, then redact here too so no caller can forget to
+        data = redact_json(json.loads(json.dumps(data, default=str)))
+        with self._lock, locked(self._lock_path):
+            size = self._file_size()
+            if size != self._size:  # another process appended since this one last wrote
+                self._seq, self._prev = self._resume()
             seq, ts = self._seq + 1, round(self._clock(), 6)
-            # normalise to plain JSON, then redact here too so no caller can forget to
-            data = redact_json(json.loads(json.dumps(data, default=str)))
             digest = _digest(self._prev, seq, ts, event, data)
             rec = {"seq": seq, "ts": ts, "event": event, "data": data,
                    "prev": self._prev, "hash": digest}
@@ -170,7 +191,7 @@ class AuditLog:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            self._seq, self._prev = seq, digest
+            self._seq, self._prev, self._size = seq, digest, size + len(line)
             replace_file(self._head_path, json.dumps({"seq": seq, "hash": digest}))
             return rec
 
