@@ -19,6 +19,7 @@ from preflight.safety.killswitch import KillSwitchEngaged
 from .checks import REGISTRY
 from .client import Inconclusive
 from .oracle import CheckContext, CheckResult
+from .plan_scope import plan_approval
 
 REPRODUCTIONS = 2
 
@@ -68,13 +69,14 @@ def error_reason(exc: Exception) -> str:
 def verify(ctx: CheckContext, plan: CheckPlan) -> Verdict:
     check = REGISTRY[plan.check]
     try:
-        first = check(ctx, plan, True)
-        if first.control_ok is False:
-            return Verdict(plan.invariant_id, "inconclusive",
-                           "the normal flow did not behave correctly, so the control failed", trials=1)
-        if not first.violated:
-            return Verdict(plan.invariant_id, "clean", "the invariant held", trials=1)
-        again: CheckResult = check(ctx, plan, False)
+        with plan_approval(ctx, plan, trials=REPRODUCTIONS):
+            first = check(ctx, plan, True)
+            if first.control_ok is False:
+                return Verdict(plan.invariant_id, "inconclusive",
+                               "the normal flow did not behave correctly, so the control failed", trials=1)
+            if not first.violated:
+                return Verdict(plan.invariant_id, "clean", "the invariant held", trials=1)
+            again: CheckResult = check(ctx, plan, False)
     except Inconclusive as exc:
         return Verdict(plan.invariant_id, "inconclusive", str(exc))
     except KillSwitchEngaged:

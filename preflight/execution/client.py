@@ -2,14 +2,19 @@
 
 It records each exchange as evidence (secrets redacted) and, when the gateway holds a reserved
 action for human approval, waits for a human to decide, then resends with the approval id.
+
+``under_plan`` asks a person once for a plan approval covering the reserved requests of one check plan and
+tags every call inside it with the plan; the gateway decides per request whether that approval covers it.
+This code only requests, waits for and closes plan approvals. It never grants or widens one.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -57,22 +62,29 @@ class Exchange:
 class ApiClient:
     def __init__(self, gateway: Gateway, base_url: str, approval_wait_s: float = 300.0,
                  on_wait: Callable[[str, str], None] | None = None,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep, plan_approvals: bool = False):
+        """``plan_approvals``: ask a person once per check plan (``under_plan``) instead of once per reserved
+        request. Either way a person decides; off, every reserved request waits for its own approval."""
         self.gw, self.base = gateway, base_url.rstrip("/")
         self.approval_wait_s, self.on_wait, self._sleep = approval_wait_s, on_wait, sleep
+        self.plan_approvals = plan_approvals
+        self._plan: str | None = None  # the check plan the calls belong to
+        self._plan_approval: str | None = None  # the granted plan approval they may ask to be covered by
 
     def call(self, method: str, path: str, *, token: str | None = None, json: Any = None,
              params: dict[str, Any] | None = None, label: str = "", actor: str = "",
              purpose: str = "") -> Exchange:
         url = self.base + path
         headers = {"Authorization": f"Bearer {token}"} if token else {}
+        purpose = f"{purpose}: {label}" if purpose and label and purpose != label else purpose or label
         approval_id = None
         key = uuid.uuid4().hex  # one logical call reaches the target at most once
         for attempt in range(APPROVAL_ROUNDS + 1):
             try:
                 resp = self.gw.send(method, url, headers=headers, json_body=json, params=params,
-                                    actor=actor or "agent", purpose=purpose or label, approval_id=approval_id,
-                                    idempotency_key=key)
+                                    actor=actor or "agent", purpose=purpose, approval_id=approval_id,
+                                    idempotency_key=key, plan=self._plan,
+                                    plan_approval_id=self._plan_approval)
                 break
             except ApprovalRequired as held:
                 # Ask a human only if a send will follow to use the answer. A re-filed approval (the last
@@ -85,6 +97,45 @@ class ApiClient:
                 raise Inconclusive(str(exc)) from exc
         return Exchange(label, actor, method.upper(), path, url, resp.status, json,
                         approval_id, resp.text, {k.lower(): v for k, v in resp.headers.items()})
+
+    @contextlib.contextmanager
+    def under_plan(self, plan: str, request: dict[str, Any] | None = None,
+                   label: str = "") -> Iterator[str | None]:
+        """Tag every call inside with ``plan``. With ``request`` (version, check, label, endpoints, personas,
+        budget, variations), first ask a person for a plan approval and wait for the decision: a denial or no
+        decision in time raises Inconclusive and nothing of the plan is sent. Yields the granted approval id
+        (None when nothing in the plan needs one) and closes it on the way out, unused budget and all."""
+        filed = None
+        if request and self.plan_approvals:
+            rec = self.gw.request_plan_approval(plan=plan, actor="agent", **request)
+            filed = rec["id"] if rec else None
+        outer = self._plan, self._plan_approval
+        try:
+            approval = self._wait_plan(filed, label or plan) if filed else None
+            self._plan, self._plan_approval = plan, approval
+            yield approval
+        finally:
+            self._plan, self._plan_approval = outer
+            if filed:  # done, denied, timed out or stopped: never usable again
+                self.gw.close_plan_approval(filed, "check finished")
+
+    def _wait_plan(self, approval_id: str, label: str) -> str:
+        if self.on_wait:
+            self.on_wait(approval_id, f"plan approval for {label}")
+        deadline = time.monotonic() + self.approval_wait_s
+        while time.monotonic() < deadline:
+            self.gw.killswitch.check()
+            rec = self.gw.plan_approvals.get(approval_id)
+            if rec is None:
+                raise Inconclusive(f"plan approval {approval_id} expired before anyone decided")
+            if rec["status"] == "approved":
+                return approval_id
+            if rec["status"] == "denied":
+                self.gw.audit.append("approval_denied", approval_id=approval_id, denied_by=rec["decided_by"],
+                                     reason=rec.get("reason", ""), plan=rec["binding"]["plan"])
+                raise Inconclusive(f"plan approval {approval_id} denied: {rec.get('reason', '')}")
+            self._sleep(0.2)
+        raise Inconclusive(f"plan approval {approval_id} not decided within {self.approval_wait_s:.0f}s")
 
     def _wait(self, approval_id: str, label: str) -> str:
         if self.on_wait:

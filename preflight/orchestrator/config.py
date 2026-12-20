@@ -35,6 +35,7 @@ class Config:
     poll_s: float = 1.0
     monitor_timeout_s: float = 0.0  # stop when no deploy comes for this long; 0 = keep watching
     post_fix_sweep: bool = True
+    plan_approvals: bool = False  # one human decision per check plan instead of one per reserved request
     routes: Path | None = None  # optional router dump the deploy publishes
     service_inventory: Path | None = None  # optional synthetic DNS / certificate / service fixture
     error_log: Path | None = None  # optional application error log (JSON lines: ts, method, path, status)
@@ -75,6 +76,7 @@ class _File(_Strict):
     poll_seconds: float = Field(1, gt=0)
     monitor_timeout_seconds: float = Field(0, ge=0)  # 0: watch until stopped
     post_fix_sweep: bool = True
+    plan_approvals: bool = False
 
 
 def load_config(path: Path | str) -> Config:
@@ -111,7 +113,7 @@ def load_config(path: Path | str) -> Config:
         recordings_dir=rel(f.recordings_dir),
         approval_wait_s=f.approval_wait_seconds, confirm_wait_s=f.confirm_wait_seconds,
         poll_s=f.poll_seconds, monitor_timeout_s=f.monitor_timeout_seconds,
-        post_fix_sweep=f.post_fix_sweep,
+        post_fix_sweep=f.post_fix_sweep, plan_approvals=f.plan_approvals,
         routes=rel(f.inputs.routes) if f.inputs.routes else None,
         service_inventory=rel(f.inputs.service_inventory) if f.inputs.service_inventory else None,
         error_log=rel(f.inputs.error_log) if f.inputs.error_log else None,
