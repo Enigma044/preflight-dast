@@ -255,3 +255,9 @@ class AuditLog:
             if seq > reader.entries or known != digest:
                 return Verification(False, reader.entries, f"log was cut or replaced: entry {seq} is missing")
         return Verification(True, reader.entries)
+
+
+if __name__ == "__main__":  # python -m preflight.safety.audit verify | timeline | replay ...
+    from preflight.safety.audit_cli import main
+
+    raise SystemExit(main())
