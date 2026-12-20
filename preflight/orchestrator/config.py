@@ -1,4 +1,8 @@
-"""Run configuration (YAML). Paths are resolved relative to the repo root (config's parent dir)."""
+"""Run configuration (YAML). Paths are resolved relative to the repo root (config's parent dir).
+
+The config names the test accounts (name, tenant, role) and never holds a credential: their e-mail and
+password come from ``preflight.safety.vault`` (environment variables or the git-ignored
+``credentials_file``) and live in memory only."""
 
 from __future__ import annotations
 
@@ -9,6 +13,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from preflight.execution.oracle import Account
+from preflight.safety.vault import VaultError, load_credentials
 
 
 class ConfigError(ValueError):
@@ -50,18 +55,17 @@ class _Inputs(_Strict):
     service_inventory: str | None = None
 
 
-class _Account(_Strict):
+class _Account(_Strict):  # no email or password here: they come from the vault
     name: str
     tenant: str
     role: str
-    email: str
-    password: str
 
 
 class _File(_Strict):
     target: _Target
     inputs: _Inputs
     accounts: list[_Account] = Field(min_length=1)
+    credentials_file: str | None = None  # git-ignored YAML; without it, environment variables only
     out_dir: str = "out"
     recordings_dir: str = "demo/recordings"
     approval_wait_seconds: float = Field(300, gt=0)
@@ -89,10 +93,19 @@ def load_config(path: Path | str) -> Config:
     def rel(x: str) -> Path:
         return (root / x).resolve()
 
+    if len({a.name for a in f.accounts}) != len(f.accounts):
+        raise ConfigError(f"{p}: accounts: every account needs a different name")
+    try:
+        creds = load_credentials([a.name for a in f.accounts],
+                                 rel(f.credentials_file) if f.credentials_file else None)
+    except VaultError as exc:
+        raise ConfigError(f"{p}: accounts: {exc}") from None
+
     return Config(
         root=root, base_url=f.target.base_url, har=rel(f.inputs.har),
         logs_30d=rel(f.inputs.logs_30d), logs_90d=rel(f.inputs.logs_90d),
-        accounts=[Account(**a.model_dump()) for a in f.accounts], out_dir=rel(f.out_dir),
+        accounts=[Account(a.name, a.tenant, a.role, creds[a.name].email, creds[a.name].password)
+                  for a in f.accounts], out_dir=rel(f.out_dir),
         recordings_dir=rel(f.recordings_dir),
         approval_wait_s=f.approval_wait_seconds, confirm_wait_s=f.confirm_wait_seconds,
         poll_s=f.poll_seconds, monitor_timeout_s=f.monitor_timeout_seconds,

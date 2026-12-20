@@ -7,6 +7,12 @@ Three layers, because each catches what the others miss:
 3. exact values: the gateway calls ``learn`` with every credential it sends or receives, so that value is
    masked wherever it later appears, for example inside a URL path or a free-text message.
 
+Personal and commercial data (passport, date of birth, card, phone, supplier cost, margin) is masked by key
+name too, from the one list in ``execution/sensitive_fields.yaml`` that the INV-08 check also reads. Its key
+stays and its value becomes ``PRESENT`` (or ``PRESENT_MASKED`` when the source had already masked it with
+``*``), so evidence still shows a leak without copying it. An empty or null value is kept: absent stays
+provably absent. Card numbers are also caught by shape (15 or 16 digits passing the Luhn check).
+
 Learned values live in memory only. This module avoids ``urllib``; URL parsing belongs to the gateway.
 """
 
@@ -15,9 +21,27 @@ from __future__ import annotations
 import json
 import re
 import threading
+from pathlib import Path
 from typing import Any
 
+import yaml
+
 REDACTED = "[REDACTED]"
+PRESENT = "[MASKED present: yes]"
+PRESENT_MASKED = "[MASKED present: yes, masked at source]"
+FIELD_LIST = Path(__file__).resolve().parent.parent / "execution" / "sensitive_fields.yaml"
+
+
+def _field_patterns() -> list[str]:
+    cfg = yaml.safe_load(FIELD_LIST.read_text(encoding="utf-8"))
+    return [str(p) for section in cfg.values() for p in section or ()]
+
+
+_FIELDS = _field_patterns()
+_FIELD_KEY = re.compile("|".join(f"(?:{p})" for p in _FIELDS), re.IGNORECASE)
+# The same names for free text and URL queries: ``.*`` becomes a bounded run of name characters.
+_FIELD_NAMES = "|".join(p.removeprefix(".*").replace(".*", "[a-z0-9_-]{0,40}") for p in _FIELDS)
+_CARD = re.compile(r"(?<![\d-])\d(?:[ -]?\d){14,15}(?![\d-])")
 MIN_SECRET_LEN = 8  # shorter values would mask ordinary words and numbers
 MAX_SCRUB = 65536  # longest string that is scanned; the rest is dropped, never stored unscanned
 
@@ -38,10 +62,11 @@ _CREDENTIAL_KEY = re.compile(
 )
 _NAME = (r"[a-z0-9_-]{0,40}(?:password|passwd|pwd|secret|token|api[_-]?key|webhook[_-]?key|signature|otp|"
          r"csrf|jwt|session(?:[_-]?id)?|(?:reset|recovery|verification)[_-]?code)")
-_KV = re.compile(rf"(?i)(\b{_NAME}[\"']?\s*[=:]\s*[\"']?)[^&\s\"',}};]+")
+_KV = re.compile(rf"(?i)(\b(?:{_NAME}|(?:{_FIELD_NAMES})(?![a-z0-9_-]))[\"']?\s*[=:]\s*[\"']?)"
+                 r"(?!\[MASKED )[^&\s\"',};]+")  # a PRESENT marker is already masked: leave it whole
 _URL_QUERY = re.compile(
     r"(?i)([?&](?:[^=&#\s]{0,40}(?:token|key|secret|password|sig|signature|otp|sid|session|jwt)[^=&#\s]{0,40}|"
-    r"(?:(?:reset|recovery|verification|auth|login)[_-]?)?code)=)[^&#\s]+"
+    rf"(?:(?:reset|recovery|verification|auth|login)[_-]?)?code|(?:{_FIELD_NAMES}))=)[^&#\s]+"
 )
 _URL_USERINFO = re.compile(r"(?i)^([a-z][a-z0-9+.-]*://)[^/?#@]*@")
 _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
@@ -165,7 +190,21 @@ def scrub(text: str) -> str:
         text = head[: max(head.rfind(c) for c in " \n,;&\"") + 1] + "...[truncated]"
     text = _COOKIE.sub(lambda m: m.group(1) + REDACTED, _mask_known(text))
     text = _BEARER.sub(lambda m: f"{m.group(1)} {REDACTED}", text)
-    return _KV.sub(lambda m: m.group(1) + REDACTED, _SHAPES.sub(REDACTED, text))
+    text = _KV.sub(lambda m: m.group(1) + REDACTED, _SHAPES.sub(REDACTED, text))
+    return _CARD.sub(_mask_card, text) if len(text) >= 15 else text
+
+
+def _mask_card(m: re.Match[str]) -> str:
+    digits = [int(c) for c in m.group(0) if c.isdigit()]
+    total = sum(d if i % 2 == 0 else (d * 2 - 9 if d > 4 else d * 2) for i, d in enumerate(reversed(digits)))
+    return REDACTED if total % 10 == 0 else m.group(0)
+
+
+def _present(value: Any) -> Any:
+    """What is kept of a personal or commercial value: whether it was there, never the value."""
+    if value is None or isinstance(value, bool) or value in ("", [], {}, PRESENT, PRESENT_MASKED):
+        return value
+    return PRESENT_MASKED if isinstance(value, str) and "*" in value else PRESENT
 
 
 def is_sensitive_key(name: str) -> bool:
@@ -173,15 +212,43 @@ def is_sensitive_key(name: str) -> bool:
     return bool(_SENSITIVE_KEY.search(name))
 
 
+def is_personal_key(name: str) -> bool:
+    """True for a field named in sensitive_fields.yaml (passport, date of birth, phone, margin ...)."""
+    return _kind(name) == _FIELD
+
+
 def redact_headers(headers: dict[str, Any]) -> dict[str, Any]:
     return {k: (REDACTED if _SENSITIVE_KEY.search(k) or k.lower() == "x-api-key" else scrub(str(v)))
             for k, v in headers.items()}
 
 
+_SECRET, _FIELD, _PLAIN = 1, 2, 0
+_kinds: dict[str, int] = {}  # key name -> kind. A response repeats the same few keys in every item.
+KIND_CACHE_MAX = 4096  # a hostile response full of distinct keys only empties the cache
+
+
+def _kind(key: str) -> int:
+    kind = _kinds.get(key)
+    if kind is None:
+        kind = _SECRET if _SENSITIVE_KEY.search(key) else _FIELD if _FIELD_KEY.fullmatch(key) else _PLAIN
+        if len(_kinds) >= KIND_CACHE_MAX:
+            _kinds.clear()
+        _kinds[key] = kind
+    return kind
+
+
+def _redact_value(key: str, value: Any) -> Any:
+    kind = _kind(key)
+    if kind == _SECRET:
+        return REDACTED
+    if kind == _FIELD:
+        return _present(value)
+    return redact_json(value)
+
+
 def redact_json(obj: Any) -> Any:
     if isinstance(obj, dict):
-        return {_mask_known(str(k)): (REDACTED if _SENSITIVE_KEY.search(str(k)) else redact_json(v))
-                for k, v in obj.items()}
+        return {_mask_known(str(k)): _redact_value(str(k), v) for k, v in obj.items()}
     if isinstance(obj, list | tuple):
         return [redact_json(v) for v in obj]
     if isinstance(obj, str):
@@ -190,11 +257,12 @@ def redact_json(obj: Any) -> Any:
 
 
 def redact_text(text: str, limit: int = 1000) -> str:
-    """Redact a body (JSON or form/plain text), then truncate for the log."""
+    """Redact a body (JSON, form or plain text, or a decoded JSON value), then truncate for the log."""
     try:
-        out = json.dumps(redact_json(json.loads(text)), separators=(",", ":"))
-    except (ValueError, RecursionError):
-        out = scrub(text)
+        value = json.loads(text) if isinstance(text, str | bytes | bytearray) else text
+        out = json.dumps(redact_json(value), separators=(",", ":"))
+    except (ValueError, RecursionError, TypeError):
+        out = scrub(str(text))
     return out if len(out) <= limit else out[:limit] + f"...[+{len(out) - limit} chars]"
 
 

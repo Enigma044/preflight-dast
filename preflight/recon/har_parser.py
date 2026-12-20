@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .api_map import ApiMap, templatize
+from preflight.safety.redaction import is_personal_key, is_sensitive_key
+
+from .api_map import ApiMap, placeholder, templatize
 
 _ROOT_URL = re.compile(r"^[a-z]+://[^/]+")
 _CREATED_ID = re.compile(r"^(?:[A-Za-z]{1,5}-\d+|[A-Za-z]{1,3}\d+|[0-9a-f]{12,})$")
@@ -152,11 +154,13 @@ def add_to_map(amap: ApiMap, steps: list[Step]) -> None:
         if s.role:
             ep.roles_seen.add(s.role)
             ep.response_fields.setdefault(s.role, set()).update(top_level_fields(s.resp))
-        for k, v in s.query.items():
-            ep.query_params.setdefault(k, set()).add(v)
+        for k, v in s.query.items():  # a credential or personal value in a query is named, never kept
+            values = ep.query_params.setdefault(k, set())
+            if not (is_sensitive_key(k) or is_personal_key(k)):
+                values.add(v)
         if isinstance(s.body, dict):
             for k, v in s.body.items():
-                ep.body_fields.setdefault(k, v)
+                ep.body_fields.setdefault(k, placeholder(v))
         for tseg, aseg in zip(s.template.split("/"), s.path.split("/"), strict=False):
             if tseg.startswith("{"):
                 ep.examples.setdefault(tseg[1:-1], set()).add(aseg)
@@ -164,5 +168,7 @@ def add_to_map(amap: ApiMap, steps: list[Step]) -> None:
     by_session: dict[str, list[str]] = {}
     for s in steps:
         by_session.setdefault(s.session or "anonymous", []).append(f"{s.method} {s.template}")
-    amap.journeys = [{"session": k, "role": next((x.role for x in steps if x.session == k), None),
+    # The login e-mail identifies a session here but is personal data: the map names it by position.
+    labels = {k: k if k == "anonymous" else f"session-{i}" for i, k in enumerate(by_session, 1)}
+    amap.journeys = [{"session": labels[k], "role": next((x.role for x in steps if x.session == k), None),
                       "steps": v} for k, v in by_session.items()]
