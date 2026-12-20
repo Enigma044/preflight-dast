@@ -14,6 +14,11 @@ BUG_IDS = [f"S{i:02d}" for i in range(1, 29)]  # S21-S28: identity, see target/i
 # Planted only on endpoints a later deploy adds, for the event scenarios. They are not among the 28 that
 # ``make bench`` scores against seeds/seeds.yaml; the deploy-scenario tests prove them instead.
 SCENARIO_BUG_IDS = ["S29"]  # S29: cross-tenant read of a booking's documents (feature booking_documents)
+# Business-logic examples from the brief, planted after the 28 (public ground truth: bench/scenarios.yaml):
+# S30 coupon applied twice to one booking, S31 payment kept refundable after a rebook, S32 wallet payout
+# beyond the balance.
+LOGIC_BUG_IDS = ["S30", "S31", "S32"]
+SCENARIO_BUG_IDS += LOGIC_BUG_IDS
 FEATURES = {
     "booking_documents": "GET /api/v1/bookings/{bid}/documents, released in v1.2.0",
     # the same endpoint shipped for the mobile app only: the web bundle does not call it

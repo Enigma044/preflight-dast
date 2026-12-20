@@ -7,7 +7,8 @@ deploy it appears. Instances are proposals: a person still confirms them in the 
 
 A check whose parameters carry meaning the graph cannot supply (``needs_human`` in the registry, e.g.
 which prior step is required) is never instantiated here; the match is reported as skipped with that
-reason instead of guessing, because a wrong guess is a false positive.
+reason instead of guessing, because a wrong guess is a false positive. The one exception is a parameter
+the team wrote down: a workflow step's ``requires:`` in knowledge.yaml names the prior steps it needs.
 """
 
 from __future__ import annotations
@@ -48,16 +49,37 @@ def propose_from_graph(graph: KnowledgeGraph, amap: dict[str, Any],
             if method not in spec.methods:
                 out.skipped.append({**where, "reason": f"{spec.id} cannot drive a {method} request"})
                 continue
-            if spec.needs_human:
+            params = supplied(graph, kind, dst, known)
+            if missing := [p for p in spec.needs_human if p not in params]:
                 out.skipped.append({**where, "reason": (
-                    f"{spec.id} needs {', '.join(spec.needs_human)}, which the knowledge graph cannot "
+                    f"{spec.id} needs {', '.join(missing)}, which the knowledge graph cannot "
                     "supply; a person or the LLM has to propose it")})
                 continue
+            evidence = [f"knowledge.yaml applicability rule {attrs.get('selectors', [])} for {inv}"]
+            if params:
+                evidence.append(f"parameters from knowledge.yaml workflow prerequisites: {params}")
             raw = {"id": instance_id(inv, method, path), "kind": kind, "statement": statement,
-                   "method": method, "endpoint": path, "params": {}, "confidence": RULE_CONFIDENCE,
-                   "evidence": [f"knowledge.yaml applicability rule {attrs.get('selectors', [])} for {inv}"]}
+                   "method": method, "endpoint": path, "params": params, "confidence": RULE_CONFIDENCE,
+                   "evidence": evidence}
             try:
                 out.accepted.append(validate_candidate(raw, known))
             except ValueError as exc:  # a rule match that does not validate is reported, never run
                 out.skipped.append({**where, "reason": f"invalid: {exc}"})
     return out
+
+
+def supplied(graph: KnowledgeGraph, kind: str, endpoint: str, known: set[tuple[str, str]]) -> dict[str, Any]:
+    """Parameters the graph CAN supply because the team wrote them down, not because they were inferred.
+
+    valid_transitions: the endpoints of the steps a workflow step ``requires:`` in knowledge.yaml
+    (ticket requires pay). Nothing for any other kind."""
+    if kind != "valid_transitions":
+        return {}
+    required: set[str] = set()
+    for step, _ in graph.into(endpoint, "maps_to"):
+        for req in graph.nodes.get(step, {}).get("requires", []):
+            for dst, _ in graph.out(f"step:{req}", "maps_to"):
+                node = graph.nodes.get(dst, {})
+                if (node.get("method"), node.get("path")) in known and node.get("method") == "POST":
+                    required.add(str(node["path"]))
+    return {"related_endpoints": sorted(required)} if required else {}

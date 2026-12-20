@@ -33,6 +33,7 @@ class Login:
     user_id: str
     tenant_id: str
     role: str
+    name: str = ""
 
 
 @dataclass
@@ -74,7 +75,8 @@ class CheckContext:
             u = data.get("user")
             if not isinstance(u, dict) or not all(k in u for k in ("id", "tenant_id", "role")):
                 raise Inconclusive(f"login as {acct.name} returned no user id, tenant and role")
-            self._logins[acct.name] = Login(data["token"], u["id"], u["tenant_id"], u["role"])
+            self._logins[acct.name] = Login(data["token"], u["id"], u["tenant_id"], u["role"],
+                                          str(u.get("name") or ""))
             self._issued[data["token"]] = acct.name
         return self._logins[acct.name]
 

@@ -33,6 +33,13 @@ from .checks import (
     inv06_valid_transitions,
     inv07_ownership_modify,
     inv08_no_sensitive_exposure,
+    inv18_mass_assignment,
+    inv19_client_price_override,
+    inv20_client_markup_override,
+    inv21_quantity_bounds,
+    inv22_single_use_discount,
+    inv23_rebook_consistency,
+    inv24_balance_floor,
 )
 from .oracle import CheckContext, CheckResult
 
@@ -116,6 +123,59 @@ _SPECS = [
          "CHK-08.v2": "related internal routes requested with no credentials"},
         "a response carries a sensitive field unmasked", ("control read", "each exposing response"),
         "read", (), inv08_no_sensitive_exposure),
+    CheckSpec(
+        "CHK-18", "mass_assignment", "access_control", ("INV-18",), frozenset({"PATCH", "PUT"}),
+        ("a user-record path parameter", "a lowest-role account and a top-role account in one tenant"),
+        "the user edits a harmless field of their own record and keeps their role",
+        {"CHK-18.v1": "the same edit setting their own role to the top role"},
+        "the stored role is the top role (it is restored by the top-role account at once)",
+        ("control request", "violating request", "restore result"), "state_change", (),
+        inv18_mass_assignment),
+    CheckSpec(
+        "CHK-19", "client_price_override", "business_logic", ("INV-19",), frozenset({"POST"}),
+        ("a recorded journey reaches this step", "an earlier step quoted the price"),
+        "the stored total equals the server's quote",
+        {"CHK-19.v1": "add a client total (half the quote), one candidate field per request"},
+        "the stored total is below the quote", ("control request", "violating request", "money delta"),
+        "money", (), inv19_client_price_override),
+    CheckSpec(
+        "CHK-20", "client_markup_override", "business_logic", ("INV-20",), frozenset({"POST"}),
+        ("a recorded journey reaches this step", "an earlier step quoted the price"),
+        "the stored total equals the server's quote",
+        {"CHK-20.v1": "add a client markup of 0, one candidate field per request"},
+        "the stored total is below the quote", ("control request", "violating request", "money delta"),
+        "money", (), inv20_client_markup_override),
+    CheckSpec(
+        "CHK-21", "quantity_bounds", "business_logic", ("INV-21",), frozenset({"POST"}),
+        ("a recorded journey reaches this step", "an integer quantity in the body",
+         "a price in the response"),
+        "the recorded quantities give a positive price",
+        {"CHK-21.v1": "one quantity set to 0, then to -1"},
+        "the request is accepted with a price of zero or less", ("control request", "violating request"),
+        "money", (), inv21_quantity_bounds),
+    CheckSpec(
+        "CHK-22", "single_use_discount", "business_logic", ("INV-22",), frozenset({"POST"}),
+        ("a recorded journey applies a discount", "a price in the discount response"),
+        "the discount is applied once and lowers the price",
+        {"CHK-22.v1": "apply the same discount again to the same booking"},
+        "the second request is accepted and lowers the stored price again",
+        ("first application", "repeated application", "money delta"), "money", (),
+        inv22_single_use_discount),
+    CheckSpec(
+        "CHK-23", "rebook_consistency", "business_logic", ("INV-23",), frozenset({"POST"}),
+        ("a recorded journey moves a paid booking", "the booking read shows what was paid"),
+        "the new booking carries exactly what was paid",
+        {"CHK-23.v1": "read the old booking after the move"},
+        "the two bookings together hold more than was paid (the old one is still refundable)",
+        ("move request", "read of the old booking", "money delta"), "money", (), inv23_rebook_consistency),
+    CheckSpec(
+        "CHK-24", "balance_floor", "business_logic", ("INV-24",), frozenset({"POST"}),
+        ("a recorded journey makes a payout", "a balance in the payout response",
+         "a GET on the wallet the payout draws from"),
+        "the wallet balance can be read (no money moves for the control)",
+        {"CHK-24.v1": "pay out one more than the balance"},
+        "the payout is accepted and the balance is below zero", ("control payout", "violating payout"),
+        "money", (), inv24_balance_floor),
 ]
 
 CHECKS: dict[str, CheckSpec] = {s.id: s for s in _SPECS}

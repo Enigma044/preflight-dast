@@ -9,10 +9,13 @@ reserved:
     path_regex: '/(pay|payments?|charge)(/|$)'
   - name: cancellation
     methods: [POST, PUT, PATCH, DELETE]
-    path_regex: '/(cancel|cancellations?)(/|$)'
+    path_regex: '/(cancel|cancellations?|rebook)(/|$)'   # a rebook cancels the booking it moves
   - name: refund
     methods: [POST, PUT, PATCH, DELETE]
     path_regex: '/refunds?(/|$)'
+  - name: payout
+    methods: [POST, PUT, PATCH]
+    path_regex: '/payouts?(/|$)'
   - name: role_change
     methods: [POST, PUT, PATCH, DELETE]
     path_regex: '/(users|members|roles?|permissions?)(/|$)'

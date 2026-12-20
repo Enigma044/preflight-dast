@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field
 InvariantKind = Literal[
     "refund_bound", "tenant_isolation_read", "role_boundary", "price_integrity",
     "no_double_refund", "valid_transitions", "ownership_modify", "no_sensitive_exposure",
+    "mass_assignment", "client_price_override", "client_markup_override", "quantity_bounds",
+    "single_use_discount", "rebook_consistency", "balance_floor",
 ]
 
 # id -> (kind, one-line statement); keep in step with specs/invariants.md
@@ -27,6 +29,14 @@ CATALOGUE: dict[str, tuple[str, str]] = {
     "INV-06": ("valid_transitions", "an action is allowed only from a valid prior state"),
     "INV-07": ("ownership_modify", "only the owning agency may cancel or modify a booking"),
     "INV-08": ("no_sensitive_exposure", "responses never expose sensitive fields or secrets"),
+    # INV-09..16 are reserved for the identity/session/injection checks and INV-17 for the API inventory
+    "INV-18": ("mass_assignment", "a user cannot raise their own role or privileges"),
+    "INV-19": ("client_price_override", "the stored price is the server's quote, not a client-sent total"),
+    "INV-20": ("client_markup_override", "the markup is the agency's; a client-sent markup is ignored"),
+    "INV-21": ("quantity_bounds", "a zero or negative quantity is refused before it is priced"),
+    "INV-22": ("single_use_discount", "a discount code applies once to a booking"),
+    "INV-23": ("rebook_consistency", "a rebooked payment is held by one booking, not two"),
+    "INV-24": ("balance_floor", "a payout never takes the wallet balance below zero"),
 }
 
 # kind -> parameter names a proposal or plan may set (anything else is rejected)
@@ -39,6 +49,13 @@ ALLOWED_PARAMS: dict[str, set[str]] = {
     "valid_transitions": {"related_endpoints"},
     "ownership_modify": set(),
     "no_sensitive_exposure": {"related_endpoints"},
+    "mass_assignment": set(),
+    "client_price_override": set(),
+    "client_markup_override": set(),
+    "quantity_bounds": set(),
+    "single_use_discount": set(),
+    "rebook_consistency": set(),
+    "balance_floor": set(),
 }
 
 HTTP_METHOD = r"^(GET|POST|PUT|PATCH|DELETE)$"

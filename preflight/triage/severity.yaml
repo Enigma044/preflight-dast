@@ -10,6 +10,13 @@ base:
   role_boundary: high           # privilege
   ownership_modify: high
   no_sensitive_exposure: medium # data exposure
+  mass_assignment: high         # privilege: a user makes themselves admin
+  client_price_override: high   # money: the client sets the price
+  client_markup_override: high  # money: the client sets the agency margin
+  quantity_bounds: high         # money: a zero or negative quantity prices at or below zero
+  single_use_discount: high     # money: a discount stacks
+  rebook_consistency: critical  # money leaves twice: credited to the new booking and refundable on the old
+  balance_floor: critical       # money leaves: the credit line is paid out as cash
 money_over_inr: 10000           # a per-attempt money impact at or above this raises severity one level
 secret_field_regex: 'secret|jwt|key|token|password|card'   # exposed secrets raise severity one level
 assumed_exploits_per_day: 10    # used only to illustrate daily exposure; labelled as an assumption

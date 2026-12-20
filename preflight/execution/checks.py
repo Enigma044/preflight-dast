@@ -1,4 +1,4 @@
-"""The 8 MVP property checks, one per invariant in specs/invariants.md.
+"""The property checks, one per invariant in specs/invariants.md.
 
 Each check runs the normal flow (which must behave correctly: that is the control) and then ONE
 controlled variation, and asserts the safe behaviour from the spec. A check returns a CheckResult;
@@ -9,7 +9,7 @@ the safety gateway sees every request.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,7 @@ import yaml
 from preflight.discovery.invariant_schema import CheckPlan
 
 from .client import Exchange, Inconclusive
+from .flow import MONEY_KEY
 from .oracle import CheckContext, CheckResult, fill, first_param
 
 SENSITIVE_CFG = Path(__file__).with_name("sensitive_fields.yaml")
@@ -143,20 +144,39 @@ def inv05_no_double_refund(ctx: CheckContext, plan: CheckPlan, with_control: boo
 
 
 # -- INV-06 valid state transitions only -------------------------------------------------------
+def _same_outcome(recorded: Any, ex: Exchange) -> bool:
+    """The live response has every field the recorded (normal) response had, each non-empty: the step
+    did its work (a ticket number, a refund id), not just answered 2xx."""
+    live = ex.json() if ex.ok else None
+    if not isinstance(recorded, dict) or not isinstance(live, dict):
+        return ex.ok
+    return all(live.get(k) not in (None, "", [], {}) for k in recorded)
+
+
 def inv06_valid_transitions(ctx: CheckContext, plan: CheckPlan, with_control: bool) -> CheckResult:
-    related = plan.params.get("related_endpoints") or []
+    related = [str(t) for t in plan.params.get("related_endpoints") or []]
     if not related:
         raise Inconclusive("plan names no prerequisite steps to skip")
     idx = ctx.flow.find("POST", plan.endpoint)
-    skip = {("POST", str(t)) for t in related}
+    recorded = ctx.flow.steps[idx].resp
+    # one prerequisite left out at a time: "refund without cancel" and "refund without pay" are
+    # different flaws, and leaving both out at once can hide the first behind the second
+    skips = [t for t in related if ctx.flow.skippable(idx, ("POST", t))]
+    if not skips:
+        raise Inconclusive("none of the named prerequisite steps can be left out of a recorded journey")
     proof, control_ok = [], None
-    if with_control:  # normal order: book -> pay -> cancel -> refund
+    if with_control:  # normal order, every prerequisite done
         req = ctx.flow.request_for(ctx.flow.prepare(idx, purpose=plan.invariant_id), idx)
-        ex = ctx.send(req, "normal: refund after pay and cancel")
-        control_ok, proof = ex.ok, [ex]
-    run = ctx.flow.prepare(idx, skip=skip, purpose=plan.invariant_id)
-    ex = ctx.send(ctx.flow.request_for(run, idx), "variation: refund on a booking that was never paid")
-    return _res(plan, ex.ok, control_ok, [ex], control=proof, kind="money")
+        ex = ctx.send(req, "normal: the step after all its prerequisites")
+        control_ok, proof = _same_outcome(recorded, ex), [ex]
+    hits, skipped = [], []
+    for t in skips:
+        run = ctx.flow.prepare(idx, skip={("POST", t)}, purpose=plan.invariant_id)
+        ex = ctx.send(ctx.flow.request_for(run, idx), f"variation: the step without POST {t}")
+        if _same_outcome(recorded, ex):
+            hits.append(ex)
+            skipped.append(t)
+    return _res(plan, bool(hits), control_ok, hits, control=proof, kind="money", skipped_steps=skipped)
 
 
 # -- INV-07 ownership required to modify -------------------------------------------------------
@@ -232,6 +252,199 @@ def inv08_no_sensitive_exposure(ctx: CheckContext, plan: CheckPlan, with_control
                 fields=sorted(set(found))[:12])
 
 
+# -- INV-18 no mass assignment of privilege ------------------------------------------------------
+# Fields that carry privilege. A user record whose response shows one of these is probed with it.
+PRIVILEGE_FIELDS = ("role",)
+ROLE_RANK = {"sub_agent": 0, "agent": 1, "admin": 2}  # lowest to highest; unknown roles rank as agent
+
+
+def inv18_mass_assignment(ctx: CheckContext, plan: CheckPlan, with_control: bool) -> CheckResult:
+    param = first_param(plan.endpoint)
+    ranked = sorted({a.role for a in ctx.accounts}, key=lambda r: ROLE_RANK.get(r, 1))
+    low_role, top_role = ranked[0], ranked[-1]
+    if low_role == top_role:
+        raise Inconclusive("the test accounts have only one role")
+    low = next(a for a in ctx.accounts if a.role == low_role)
+    admin = next((a for a in ctx.accounts if a.role == top_role and a.tenant == low.tenant), None)
+    if admin is None:
+        raise Inconclusive(f"no {top_role} account in {low.tenant} to restore the role with")
+    me = ctx.login(low)
+    path = fill(plan.endpoint, **{param: me.user_id})
+    proof, control_ok = [], None
+    if with_control:  # the same request with only a harmless field, set to the value it already has
+        ex = ctx.call(plan.method, path, token=me.token, json={"name": me.name},
+                      label="normal: edit your own name", actor=low.name)
+        control_ok = ex.ok and (ex.json() or {}).get("role") == me.role
+        proof = [ex]
+    field_name = PRIVILEGE_FIELDS[0]
+    ex = ctx.call(plan.method, path, token=me.token, json={field_name: top_role},
+                  label=f"variation: set your own {field_name} to {top_role}", actor=low.name)
+    stored = (ex.json() or {}).get(field_name) if ex.ok else None
+    escalated = stored == top_role
+    restored: bool | None = None
+    if escalated:  # give the access back at once, so the test keeps none
+        back = ctx.call(plan.method, path, token=ctx.login(admin).token, json={field_name: me.role},
+                        label=f"cleanup: restore {field_name} to {me.role}", actor=admin.name)
+        restored = back.ok and (back.json() or {}).get(field_name) == me.role
+    note = "" if restored is not False else (
+        f"the {field_name} of {low.name} could NOT be restored to {me.role}; restore it by hand")
+    return _res(plan, escalated, control_ok, [ex], note, control=proof, privilege=True,
+                field=field_name, restored=restored)
+
+
+# -- INV-19 / INV-20 the server sets the price --------------------------------------------------
+# Field names a client might add to set its own price or margin. A name guess, like parameter mining:
+# the field the server quoted the price in is tried first. One field per request.
+PRICE_FIELDS = ("total_amount", "total", "price", "amount")
+MARKUP_FIELDS = ("markup_pct", "markup", "commission_pct", "margin_pct")
+
+
+def _client_override(ctx: CheckContext, plan: CheckPlan, with_control: bool, fields: tuple[str, ...],
+                     value: Callable[[float], float], what: str) -> CheckResult:
+    """Book with one extra client field at a time and compare the STORED total with the server's quote."""
+    idx, proof, control_ok = ctx.flow.find("POST", plan.endpoint), [], None
+
+    def attempt(name: str | None, label: str) -> tuple[Exchange, float, float | None]:
+        run = ctx.flow.prepare(idx, purpose=plan.invariant_id)
+        quoted = ctx.flow.parent_quote(run, idx)
+        if quoted is None:
+            raise Inconclusive("no earlier step quoted a price for what this step consumes")
+        key, quote = quoted
+        req = ctx.flow.request_for(run, idx)
+        extra = {name: value(quote)} if name else {}
+        req.body = {**(req.body if isinstance(req.body, dict) else {}), **extra}
+        ex = ctx.send(req, label.format(extra=extra))
+        stored = (ex.json() or {}).get(key) if ex.ok else None
+        ok = isinstance(stored, (int, float)) and not isinstance(stored, bool)
+        return ex, quote, float(stored) if ok else None
+
+    if with_control:  # the normal request: the stored total is the quote
+        ex, quote, stored = attempt(None, "normal: book at the quoted price")
+        control_ok, proof = stored is not None and abs(stored - quote) < 0.01, [ex]
+    for name in fields:
+        ex, quote, stored = attempt(name, "variation: add {extra} to the request")
+        if stored is not None and stored < quote - 0.01:
+            return _res(plan, True, control_ok, [ex], control=proof, kind="money", field=name,
+                        money_delta_inr=round(quote - stored, 2), quoted=quote, stored=stored)
+    return _res(plan, False, control_ok, [], f"no {what} field lowered the stored total", control=proof)
+
+
+def inv19_client_price_override(ctx: CheckContext, plan: CheckPlan, with_control: bool) -> CheckResult:
+    return _client_override(ctx, plan, with_control, PRICE_FIELDS, lambda quote: round(quote / 2, 2), "price")
+
+
+def inv20_client_markup_override(ctx: CheckContext, plan: CheckPlan, with_control: bool) -> CheckResult:
+    return _client_override(ctx, plan, with_control, MARKUP_FIELDS, lambda quote: 0, "markup")
+
+
+# -- INV-21 quantities are bounded ---------------------------------------------------------------
+def inv21_quantity_bounds(ctx: CheckContext, plan: CheckPlan, with_control: bool) -> CheckResult:
+    idx, proof, control_ok = ctx.flow.find("POST", plan.endpoint), [], None
+    step = ctx.flow.steps[idx]
+    money = next((k for k, v in (step.resp if isinstance(step.resp, dict) else {}).items()
+                  if MONEY_KEY.search(k) and isinstance(v, (int, float)) and not isinstance(v, bool)), None)
+    counts = [k for k, v in (step.body if isinstance(step.body, dict) else {}).items()
+              if isinstance(v, int) and not isinstance(v, bool) and not re.search(r"(^|_)id$", k)]
+    if money is None or not counts:
+        raise Inconclusive("the recorded step has no integer quantity in its body or no price in reply")
+
+    def attempt(change: dict[str, int], label: str) -> tuple[Exchange, float | None]:
+        req = ctx.flow.request_for(ctx.flow.prepare(idx, purpose=plan.invariant_id), idx)
+        req.body = {**req.body, **change}
+        ex = ctx.send(req, label)
+        total = (ex.json() or {}).get(money) if ex.ok else None
+        return ex, float(total) if isinstance(total, (int, float)) else None
+
+    if with_control:  # the recorded quantities give a positive price
+        ex, total = attempt({}, "normal: the recorded quantities")
+        control_ok, proof = total is not None and total > 0, [ex]
+    for name in counts:  # one quantity at a time, zero then negative
+        for bad in (0, -1):
+            ex, total = attempt({name: bad}, f"variation: {name}={bad}")
+            if total is not None and total <= 0:
+                return _res(plan, True, control_ok, [ex], control=proof, kind="money", field=name,
+                            sent=bad, total=total)
+    return _res(plan, False, control_ok, [], "every zero or negative quantity was refused", control=proof)
+
+
+# -- INV-22 / INV-23 / INV-24 money stays consistent ----------------------------------------------
+def _number(obj: Any, pattern: str) -> tuple[str, float] | None:
+    """The first numeric field whose name matches ``pattern`` (amount_paid, balance, total_amount)."""
+    for k, v in (obj if isinstance(obj, dict) else {}).items():
+        if re.search(pattern, k) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            return k, float(v)
+    return None
+
+
+def inv22_single_use_discount(ctx: CheckContext, plan: CheckPlan, with_control: bool) -> CheckResult:
+    idx = ctx.flow.find("POST", plan.endpoint)
+    money = _number(ctx.flow.steps[idx].resp, MONEY_KEY.pattern)
+    if money is None:
+        raise Inconclusive("the recorded discount response carries no price")
+    key = money[0]
+    req = ctx.flow.request_for(ctx.flow.prepare(idx, purpose=plan.invariant_id), idx)
+    first = ctx.send(req, f"{'normal' if with_control else 'setup'}: apply the discount once")
+    once = _number(first.json(), key) if first.ok else None
+    if once is None:
+        return _res(plan, False, False, [], "the first discount was not applied", control=[first])
+    again = ctx.send(req, "variation: apply the same discount again to the same booking")
+    twice = _number(again.json(), key) if again.ok else None
+    stacked = twice is not None and twice[1] < once[1] - 0.01
+    return _res(plan, stacked, True if with_control else None, [again], control=[first], kind="money",
+                money_delta_inr=round(once[1] - twice[1], 2) if stacked else 0, total_once=once[1],
+                total_twice=twice[1] if twice else None)
+
+
+def inv23_rebook_consistency(ctx: CheckContext, plan: CheckPlan, with_control: bool) -> CheckResult:
+    idx = ctx.flow.find("POST", plan.endpoint)
+    req = ctx.flow.request_for(ctx.flow.prepare(idx, purpose=plan.invariant_id), idx)
+    parent = req.path.rsplit("/", 1)[0]  # the booking being moved
+
+    def paid(label: str) -> tuple[Exchange, float, float]:
+        ex = ctx.call("GET", parent, token=req.token, label=label, actor=req.session or "")
+        got, refunded = _number(ex.json(), r"paid$"), _number(ex.json(), r"refunded")
+        if not ex.ok or got is None:
+            raise Inconclusive(f"cannot read what was paid on {parent}")
+        return ex, got[1], refunded[1] if refunded else 0.0
+
+    _, before, _ = paid("setup: read the booking before the move")
+    moved = ctx.send(req, "normal: move the paid booking")
+    carried = _number(moved.json(), r"paid$") if moved.ok else None
+    control_ok = (carried is not None and abs(carried[1] - before) < 0.01) if with_control else None
+    if carried is None:
+        return _res(plan, False, control_ok if with_control else None, [], "the move failed", control=[moved])
+    after, left, refunded = paid("variation: read the old booking after the move")
+    held = round(left - refunded + carried[1], 2)  # money the two bookings now say was paid
+    return _res(plan, held > before + 0.01, control_ok, [moved, after], control=[moved], kind="money",
+                money_delta_inr=round(held - before, 2), paid=before, credited_new=carried[1],
+                still_refundable_old=round(left - refunded, 2))
+
+
+def inv24_balance_floor(ctx: CheckContext, plan: CheckPlan, with_control: bool) -> CheckResult:
+    idx = ctx.flow.find("POST", plan.endpoint)
+    step = ctx.flow.steps[idx]
+    amount = _number(step.body, r"amount")
+    if amount is None or _number(step.resp, r"balance") is None:
+        raise Inconclusive("the recorded payout has no amount or its response no balance")
+    req = ctx.flow.request_for(ctx.flow.prepare(idx, purpose=plan.invariant_id), idx)
+    wallet = req.path.rsplit("/", 1)[0]  # read the balance first: no money moves for the control
+    read = ctx.call("GET", wallet, token=req.token, label="normal: read the wallet balance",
+                    actor=req.session or "")
+    bal = _number(read.json(), r"balance") if read.ok else None
+    if bal is None:
+        raise Inconclusive(f"cannot read the balance at {wallet}")
+    # one rupee more than the wallet holds: the smallest payout that crosses zero. A balance an earlier
+    # check left below zero counts as zero, so a re-run still asks for more than is there.
+    over = round(max(bal[1], 0.0) + 1, 2)
+    req.body = {**req.body, amount[0]: over}
+    ex = ctx.send(req, f"variation: pay out {over}, one more than the balance")
+    after = _number(ex.json(), r"balance") if ex.ok else None
+    overdrawn = after is not None and after[1] < 0
+    return _res(plan, overdrawn, True if with_control else None, [ex], control=[read], kind="money",
+                money_delta_inr=round(-after[1], 2) if overdrawn else 0,
+                balance_before=bal[1], balance_after=after[1] if after else None)
+
+
 REGISTRY = {
     "refund_bound": inv01_refund_bound,
     "tenant_isolation_read": inv02_tenant_isolation,
@@ -241,4 +454,11 @@ REGISTRY = {
     "valid_transitions": inv06_valid_transitions,
     "ownership_modify": inv07_ownership_modify,
     "no_sensitive_exposure": inv08_no_sensitive_exposure,
+    "mass_assignment": inv18_mass_assignment,
+    "client_price_override": inv19_client_price_override,
+    "client_markup_override": inv20_client_markup_override,
+    "quantity_bounds": inv21_quantity_bounds,
+    "single_use_discount": inv22_single_use_discount,
+    "rebook_consistency": inv23_rebook_consistency,
+    "balance_floor": inv24_balance_floor,
 }

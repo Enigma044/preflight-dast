@@ -106,6 +106,17 @@ class RefundIn(BaseModel):
     reason: str = ""
 
 
+class CouponIn(BaseModel):
+    code: str
+
+
+class PayoutIn(BaseModel):
+    amount: float
+
+
+COUPONS = {"WELCOME10": 10.0}  # code -> percent off; one coupon per booking
+
+
 class UserPatch(BaseModel):
     name: str | None = None
     phone: str | None = None
@@ -200,6 +211,8 @@ export const pay = (id, amount) => call("POST", `/bookings/${id}/pay`, {amount})
 export const cancel = (id) => call("POST", `/bookings/${id}/cancel`);
 export const refund = (id, amount) => call("POST", `/bookings/${id}/refunds`, {amount});
 export const issueTicket = (id) => call("POST", `/bookings/${id}/ticket`);
+export const applyCoupon = (id, code) => call("POST", `/bookings/${id}/coupon`, {code});
+export const rebook = (id) => call("POST", `/bookings/${id}/rebook`);
 export const invoice = (id) => call("GET", `/invoices/${id}`);
 export const customer = (id) => call("GET", `/customers/${id}`);
 export const listUsers = () => call("GET", "/users");
@@ -213,6 +226,7 @@ export const stepUp = (password) => call("POST", "/auth/step-up", {password});
 export const changeEmail = (new_email) => call("PATCH", "/agency/profile/email", {new_email});
 export const confirmEmail = (token) => call("POST", "/agency/profile/email/confirm", {token});
 export const wallet = () => call("GET", "/wallet");
+export const walletPayout = (amount) => call("POST", "/wallet/payouts", {amount});
 export const pnr = (code) => call("GET", `/pnr/${code}`);
 """
 # Added to the bundle by the release that ships the feature (v1.2.0 in the event scenario).
@@ -406,6 +420,50 @@ async def refund(bid: str, body: RefundIn, user: User = Depends(current_user)):
     rid = f"RF-{world.next('refund'):04d}"
     world.refunds.append(dict(id=rid, booking_id=bid, amount=body.amount, by=user.id))
     return {"refund_id": rid, "refunded_total": b["refunded_total"]}
+
+
+@app.post("/api/v1/bookings/{bid}/coupon")
+async def apply_coupon(bid: str, body: CouponIn, user: User = Depends(current_user)):
+    need_role(user, "admin", "agent")
+    b = tenant_booking(bid, user)
+    pct = COUPONS.get(body.code.upper())
+    if pct is None:
+        fail(404, "unknown coupon")
+    if b["status"] != "pending_payment":
+        fail(409, "a coupon applies only before payment")
+    if b.get("coupon") and not vulnerable("S30"):  # S30: the coupon is applied again, discount stacks
+        fail(409, "a coupon was already applied to this booking")
+    b["coupon"] = body.code.upper()
+    b["total_amount"] = round(b["total_amount"] * (1 - pct / 100), 2)
+    return {"booking_id": bid, "coupon": b["coupon"], "total_amount": b["total_amount"]}
+
+
+@app.post("/api/v1/bookings/{bid}/rebook")
+async def rebook(bid: str, user: User = Depends(current_user)):
+    """Move a paid booking to a new one; the payment goes with it as credit."""
+    need_role(user, "admin", "agent")
+    b = tenant_booking(bid, user)
+    if b["status"] != "paid":
+        fail(409, "only a paid booking can be rebooked")
+    nid = f"BK-{world.next('booking')}"
+    world.bookings[nid] = {**b, "id": nid, "created_by": user.id, "ticket_no": None, "refunded_total": 0.0}
+    b["status"], b["rebooked_to"] = "cancelled", nid
+    if not vulnerable("S31"):  # S31: the payment is credited to the new booking AND stays refundable here
+        b["amount_paid"] = 0.0
+    return public_booking(world.bookings[nid], user)
+
+
+@app.post("/api/v1/wallet/payouts")
+async def wallet_payout(body: PayoutIn, user: User = Depends(current_user)):
+    """Pay wallet money out to the agency's bank account."""
+    need_role(user, "admin")
+    w = world.wallets[user.tenant_id]
+    if body.amount <= 0:
+        fail(422, "payout must be positive")
+    if body.amount > w["balance"] and not vulnerable("S32"):  # S32: pays out the credit line as cash
+        fail(400, "payout exceeds the wallet balance")
+    w["balance"] = round(w["balance"] - body.amount, 2)
+    return {"tenant_id": user.tenant_id, "balance": w["balance"], "credit_limit": w["credit_limit"]}
 
 
 @app.get("/api/v1/bookings/{bid}/documents")

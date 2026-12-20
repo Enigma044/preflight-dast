@@ -140,10 +140,10 @@ def test_event_scenarios_count_for_precision_but_not_for_seed_recall(tmp_path):
         _ticket("FIND-INV-02.docs", "tenant_isolation_read", ("GET", "/api/v1/bookings/BK-2001/documents")),
         _ticket("FIND-WRONG-KIND", "role_boundary", ("GET", "/api/v1/bookings/BK-2001/documents")),
     ]))
-    r = score(tmp_path, seeds)  # the public bench/scenarios.yaml holds S29
+    r = score(tmp_path, seeds)  # the public bench/scenarios.yaml holds S29 and the logic scenarios S30-S32
     assert r["matched"] == {"FIND-INV-02.docs": ["S29"], "FIND-WRONG-KIND": []}
     assert r["found_ids"] == [] and r["found"] == 0 and r["total"] == 6  # recall is on the seeds only
-    assert r["scenarios"] == {"total": 1, "found_ids": ["S29"]} and r["precision"] == 0.5
+    assert r["scenarios"] == {"total": 4, "found_ids": ["S29"]} and r["precision"] == 0.5
     report = tmp_path / "B.md"
     write_report(r, report)
-    assert "Event scenarios caught (public, `bench/scenarios.yaml`) | 1 / 1 (S29)" in report.read_text()
+    assert "Planted scenarios caught (public, `bench/scenarios.yaml`) | 1 / 4 (S29)" in report.read_text()

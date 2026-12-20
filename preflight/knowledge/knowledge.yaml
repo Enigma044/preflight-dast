@@ -16,14 +16,16 @@ discovery:
 # Business workflows, in order. A step maps to every endpoint whose method and templated path match.
 workflows:
   booking_lifecycle:
-    title: Search -> Hold -> Book -> Pay -> Cancel -> Refund
+    title: Search -> Hold -> Book -> Pay -> Ticket -> Cancel -> Refund
     steps:
       - {name: search, method: GET, path: '^/api/v\d+/search$'}
       - {name: hold, method: POST, path: '^/api/v\d+/holds$'}
       - {name: book, method: POST, path: '^/api/v\d+/bookings$'}
       - {name: pay, method: POST, path: '^/api/v\d+/bookings/\{[a-z_]+\}/pay$'}
+      - {name: ticket, method: POST, path: '^/api/v\d+/bookings/\{[a-z_]+\}/ticket$', requires: [pay]}
       - {name: cancel, method: POST, path: '^/api/v\d+/bookings/\{[a-z_]+\}/cancel$'}
-      - {name: refund, method: POST, path: '^/api/v\d+/bookings/\{[a-z_]+\}/refunds$'}
+      - {name: refund, method: POST, path: '^/api/v\d+/bookings/\{[a-z_]+\}/refunds$',
+         requires: [pay, cancel]}
   password_reset:
     title: Request -> Confirm
     steps:
@@ -61,3 +63,17 @@ applicability:
     - methods: [GET]
       response_fields_any: [passport_no, dob, supplier_cost, internal_margin, password, secret, api_key,
                             jwt_secret, deploy_token, supplier_webhook_key]
+  INV-18:
+    - {methods: [PATCH, PUT], path: '/(users|members|accounts)/\{[a-z_]+\}$'}
+  INV-19:
+    - {steps: [booking_lifecycle.book]}
+  INV-20:
+    - {steps: [booking_lifecycle.book]}
+  INV-21:
+    - {steps: [booking_lifecycle.hold]}
+  INV-22:
+    - {methods: [POST], path: '/(coupons?|vouchers?|promo_?codes?|discounts?)$'}
+  INV-23:
+    - {methods: [POST], path: '/(rebook|reschedule)$'}
+  INV-24:
+    - {methods: [POST], path: '/(payouts?|withdrawals?)$'}

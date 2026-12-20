@@ -66,6 +66,10 @@ class Step(_Strict):
     name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,40}$")
     method: str
     path: str
+    # earlier steps of the same workflow whose STATE this step needs (pay before ticket). Team-authored,
+    # so a valid_transitions check can leave each one out without guessing. Never a step that creates an
+    # id this step uses: leaving that out is not a state skip.
+    requires: tuple[str, ...] = ()
 
     @field_validator("method")
     @classmethod
@@ -89,6 +93,9 @@ class Workflow(_Strict):
         names = [s.name for s in self.steps]
         if len(set(names)) != len(names):
             raise ValueError(f"duplicate step names in {names}")
+        for i, st in enumerate(self.steps):
+            if bad := set(st.requires) - set(names[:i]):
+                raise ValueError(f"step {st.name} requires {sorted(bad)}, which are not earlier steps")
         return self
 
 

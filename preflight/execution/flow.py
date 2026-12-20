@@ -8,6 +8,7 @@ those through the gateway with fresh live ids, and hands back the request the ch
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +16,8 @@ from typing import Any
 from preflight.recon.har_parser import Step, created_ids
 
 from .client import ApiClient, Exchange, Inconclusive
+
+MONEY_KEY = re.compile(r"amount|total|price", re.I)  # a response field that carries a price
 
 
 def _strings(obj: Any) -> Iterable[str]:
@@ -93,6 +96,17 @@ class Flow:
                 work.append(j)
         return sorted(inc)
 
+    def skippable(self, target: int, step: tuple[str, str]) -> bool:
+        """True when ``step`` (method, template) is one of the target's prerequisites and leaving it out
+        removes no id that the remaining steps use. Skipping the step that creates the booking would
+        send the recorded id instead, which on a live system can name someone else's booking."""
+        inc = self.closure(target)
+        gone = [i for i in inc if i != target and (self.steps[i].method, self.steps[i].template) == step]
+        if not gone:
+            return False
+        used = set().union(*(self._refs[i] for i in inc if i not in gone))
+        return not any(self._resp[i] & used for i in gone)
+
     # -- running ---------------------------------------------------------------------------------
     def prepare(self, target: int, skip: Iterable[tuple[str, str]] = (), purpose: str = "") -> Run:
         """Replay the target's prerequisites live, except steps named in ``skip``."""
@@ -130,6 +144,20 @@ class Flow:
                     live = _obj(ex.json()).get(key)
                     if isinstance(live, (int, float)):
                         return float(live)
+        return None
+
+    def parent_quote(self, run: Run, idx: int) -> tuple[str, float] | None:
+        """The price the server quoted for the thing step ``idx`` consumes: a money field (amount,
+        total or price) in the live response of the earlier step that created an id ``idx`` uses (the
+        hold a booking is made from)."""
+        for j in sorted(run.live, reverse=True):
+            if not self._resp[j] & self._refs[idx]:
+                continue
+            for key, value in _obj(self.steps[j].resp).items():
+                if MONEY_KEY.search(key) and isinstance(value, (int, float)) and not isinstance(value, bool):
+                    live = _obj(run.live[j].json()).get(key)
+                    if isinstance(live, (int, float)) and not isinstance(live, bool):
+                        return key, float(live)
         return None
 
     # -- id correlation --------------------------------------------------------------------------

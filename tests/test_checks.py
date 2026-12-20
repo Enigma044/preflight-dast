@@ -10,6 +10,7 @@ import httpx
 import pytest
 import uvicorn
 
+from preflight.discovery.invariant_schema import CheckPlan
 from preflight.discovery.invariants import propose_invariants
 from preflight.discovery.rulebook import Rulebook
 from preflight.execution import verifier
@@ -28,9 +29,31 @@ from target.store import DEPLOY_TOKEN, PASSWORD
 
 REC = Path(__file__).resolve().parent.parent / "demo" / "recordings"
 
-# what each check must conclude on the vulnerable build (spec variations, unmodified)
+# what each check must conclude on the vulnerable build (spec variations, unmodified). INV-06 on refunds
+# leaves out one prerequisite at a time, so "refund without cancel" (S11) is found; leaving out pay is
+# still refused ("nothing was paid"), in both builds.
 VULNERABLE = {"INV-01": "finding", "INV-02": "finding", "INV-03": "finding", "INV-04": "clean",
-              "INV-05": "finding", "INV-06": "clean", "INV-07": "clean", "INV-08": "finding"}
+              "INV-05": "finding", "INV-06": "finding", "INV-07": "clean", "INV-08": "finding"}
+
+# Instances the knowledge.yaml rules add with no LLM (the same plans the rule proposer emits, see
+# test_knowledge_graph.py::test_rules_turn_the_new_kinds_into_instances), with the planted switch each finds.
+TICKET, USER = "/api/v1/bookings/{booking_id}/ticket", "/api/v1/users/{user_id}"
+RULE_PLANS = {
+    f"INV-18@PATCH {USER}": ("mass_assignment", "PATCH", USER, {}, "S03"),
+    "INV-19@POST /api/v1/bookings": ("client_price_override", "POST", "/api/v1/bookings", {}, "S05"),
+    "INV-20@POST /api/v1/bookings": ("client_markup_override", "POST", "/api/v1/bookings", {}, "S06"),
+    "INV-21@POST /api/v1/holds": ("quantity_bounds", "POST", "/api/v1/holds", {}, "S07"),
+    f"INV-06@POST {TICKET}": ("valid_transitions", "POST", TICKET,
+                              {"related_endpoints": ["/api/v1/bookings/{booking_id}/pay"]}, "S10"),
+    # the business-logic examples from the brief, planted as S30-S32
+    "INV-22@POST /api/v1/bookings/{booking_id}/coupon": (
+        "single_use_discount", "POST", "/api/v1/bookings/{booking_id}/coupon", {}, "S30"),
+    "INV-23@POST /api/v1/bookings/{booking_id}/rebook": (
+        "rebook_consistency", "POST", "/api/v1/bookings/{booking_id}/rebook", {}, "S31"),
+    "INV-24@POST /api/v1/wallet/payouts": ("balance_floor", "POST", "/api/v1/wallet/payouts", {}, "S32"),
+}
+VULNERABLE.update({inv: "finding" for inv in RULE_PLANS})
+SWITCH = {inv: spec[4] for inv, spec in RULE_PLANS.items()} | {"INV-06": "S11"}
 
 
 @pytest.fixture(scope="module")
@@ -56,9 +79,9 @@ def live(tmp_path_factory):
     t.join(timeout=5)
 
 
-def deploy(base, mode):
+def deploy(base, mode, patched=()):
     r = httpx.post(base + "/_deploy", headers={"x-deploy-token": DEPLOY_TOKEN},
-                   json={"version": "t", "mode": mode, "reset": True})
+                   json={"version": "t", "mode": mode, "reset": True, "patched": list(patched)})
     assert r.status_code == 200
 
 
@@ -87,6 +110,8 @@ def harness(live, api_map_dict, tmp_path):
     book.confirm_invariants("alice")
     book.confirm_low_confidence("INV-08", "alice")
     plans = {p.invariant_id: p for p in plan_checks(llm, book.confirmed()).plans}
+    plans.update({inv: CheckPlan(invariant_id=inv, check=k, method=m, endpoint=e, params=prm)
+                  for inv, (k, m, e, prm, _) in RULE_PLANS.items()})
     yield base, ctx, plans, gw
     stop.set()
     gw.close()
@@ -110,6 +135,46 @@ def test_fixed_build_is_clean(harness, inv):
     deploy(base, "fixed")
     v = verify(ctx, plans[inv])
     assert v.status == "clean", (inv, v.status, v.reason)
+
+
+@pytest.mark.parametrize("inv", sorted(SWITCH))
+def test_each_check_finds_its_own_switch_and_nothing_else(harness, inv):
+    """Only the one planted switch patched: that check goes clean. Proves the finding is the switch, not
+    a side effect of another bug on the same endpoint (S05 and S06 share POST /bookings)."""
+    base, ctx, plans, gw = harness
+    deploy(base, "vulnerable", patched=[SWITCH[inv]])
+    v = verify(ctx, plans[inv])
+    assert v.status == "clean", (inv, v.status, v.reason)
+
+
+def test_a_role_escalation_is_given_back_right_after_the_proof(harness):
+    from target.store import world
+
+    base, ctx, plans, gw = harness
+    deploy(base, "vulnerable")
+    before = {u.id: u.role for u in world.users.values()}
+    v = verify(ctx, plans["INV-18@PATCH /api/v1/users/{user_id}"])
+    assert v.status == "finding" and v.finding.impact["restored"] is True
+    assert {u.id: u.role for u in world.users.values()} == before  # no access kept
+    labels = [e["label"] for e in v.finding.proof]
+    assert all("variation: set your own role" in x for x in labels)
+
+
+def test_money_checks_record_the_stored_total_not_just_the_status(harness):
+    base, ctx, plans, gw = harness
+    deploy(base, "vulnerable")
+    for inv in ("INV-19@POST /api/v1/bookings", "INV-20@POST /api/v1/bookings"):
+        f = verify(ctx, plans[inv]).finding
+        assert f.impact["stored"] < f.impact["quoted"] and f.impact["money_delta_inr"] > 0, inv
+    f = verify(ctx, plans["INV-21@POST /api/v1/holds"]).finding
+    assert f.impact["field"] == "pax" and f.impact["total"] <= 0
+    f = verify(ctx, plans["INV-22@POST /api/v1/bookings/{booking_id}/coupon"]).finding
+    assert f.impact["total_twice"] < f.impact["total_once"]
+    f = verify(ctx, plans["INV-23@POST /api/v1/bookings/{booking_id}/rebook"]).finding
+    # the new booking holds the payment AND the old one can still refund all of it
+    assert f.impact["credited_new"] == f.impact["paid"] == f.impact["still_refundable_old"] > 0
+    f = verify(ctx, plans["INV-24@POST /api/v1/wallet/payouts"]).finding
+    assert f.impact["balance_after"] < 0
 
 
 def test_everything_went_through_the_gateway_and_was_audited(harness):

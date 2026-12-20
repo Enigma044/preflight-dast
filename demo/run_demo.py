@@ -35,7 +35,7 @@ from preflight.safety.approval import ApprovalQueue  # noqa: E402
 from preflight.safety.errors import GatewayError  # noqa: E402
 from preflight.ui import decisions  # noqa: E402  (records each invariant decision on the audit chain)
 from target import gen_data  # noqa: E402
-from target.bugs import BUG_IDS  # noqa: E402
+from target.bugs import BUG_IDS, LOGIC_BUG_IDS  # noqa: E402
 from target.store import DEPLOY_TOKEN  # noqa: E402
 
 TARGET = "http://127.0.0.1:8000"
@@ -109,11 +109,11 @@ def developer(orch, delay: float) -> None:
     deploy("v1.1.0", "fixed", reset=False)
     say("developer", "v1.1.0 deployed (every planted bug fixed)")
     wait_cycles(orch, 2)
-    deploy("v1.2.0", "vulnerable", reset=False, patched=tuple(BUG_IDS), features=FEATURE)
+    deploy("v1.2.0", "vulnerable", reset=False, patched=tuple(BUG_IDS + LOGIC_BUG_IDS), features=FEATURE)
     say("developer", "v1.2.0 deployed: new GET /api/v1/bookings/{id}/documents (it has a planted bug)")
     wait_cycles(orch, 3)
     deploy("v1.3.0", "vulnerable", reset=False,
-           patched=tuple(b for b in BUG_IDS if b != "S08") + ("S29",), features=FEATURE)
+           patched=tuple(b for b in BUG_IDS if b != "S08") + ("S29", *LOGIC_BUG_IDS), features=FEATURE)
     say("developer", "v1.3.0 deployed: documents fixed, but a refactor brought S08 back")
     wait_cycles(orch, 4)
     orch.stop("demo: every scripted deploy was processed")

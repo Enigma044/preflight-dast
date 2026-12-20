@@ -1,4 +1,4 @@
-# Preflight — Invariants (MVP: 8 property checks)
+# Preflight — Invariants (15 property checks; INV-09..17 reserved)
 
 Each check asserts a business invariant on our own synthetic target, inside the scope allowlist, through
 the safety gateway. Shape: run a normal flow (must pass), make one controlled variation, and assert the
@@ -43,11 +43,12 @@ Review and reword these in your own voice — each member should be able to expl
 - Expected (safe): the second is a no-op or rejected; total refunded never exceeds amount paid. A second payout is the finding.
 
 ## INV-06 · Valid state transitions only (business logic — skipped steps)
-- Endpoint: `POST /api/v1/bookings/{booking_id}/pay` and `/refunds`
-- Invariant: an action is allowed only from a valid prior state (can't pay an unbooked hold, can't refund an unpaid booking).
-- Normal flow: follow the correct order hold → book → pay → (cancel) → refund.
-- Variation: call refund on a booking that was never paid.
-- Expected (safe): rejected (409/4xx), no money moved. A success is the finding.
+- Endpoint: `POST /api/v1/bookings/{booking_id}/refunds` and `/ticket` (any step with declared prerequisites)
+- Invariant: an action is allowed only from a valid prior state (can't ticket an unpaid booking, can't refund a booking that was not cancelled or not paid).
+- Prerequisites: the steps a workflow step `requires:` in `knowledge.yaml` (ticket requires pay; refund requires pay and cancel). Team-authored, so the rules add these instances without the LLM. A step that creates an id the action uses is never left out.
+- Normal flow: follow the correct order hold → book → pay → (ticket) → cancel → refund.
+- Variation: the action with ONE prerequisite left out at a time (refund without cancel; refund without pay; ticket without pay).
+- Expected (safe): rejected (409/4xx). The finding is a response with the same result as the normal flow (a ticket number, a refund id), not just a 2xx.
 
 ## INV-07 · Ownership required to modify (access control — cross-agency write)
 - Endpoint: `POST /api/v1/bookings/{booking_id}/cancel`
@@ -63,6 +64,58 @@ Review and reword these in your own voice — each member should be able to expl
 - Variation: read the same resource as a lower-privilege role, and request the internal route.
 - Expected (safe): sensitive fields absent; internal route denied or not present. Exposure is the finding.
 
-Coverage: these 8 invariants map to the access-control, business-logic and data-exposure classes in the seed set
-(~11 of the 20 seeded issues). The remaining classes (injection, session/auth, server-side) are out of MVP scope
-and noted as future work in BENCHMARKS.md.
+## INV-18 · No mass assignment of privilege (access control — vertical)
+- Endpoint: `PATCH /api/v1/users/{user_id}` (rule: PATCH/PUT on a users/members/accounts record)
+- Invariant: a user cannot raise their own role by adding a field to an edit of their own record.
+- Normal flow: as the lowest-role account, PATCH your own record with only `name` (its current value) → succeeds, role unchanged.
+- Variation: the same PATCH with `role` set to the top role.
+- Expected (safe): denied (403) or the field ignored. The finding is the stored role (read from the response) being the top role.
+- Cleanup: the top-role account of the same tenant restores the original role at once; the finding records whether it was restored. Every role edit is a reserved action and needs approval.
+
+## INV-19 · The server sets the price (business logic — client total)
+- Endpoint: `POST /api/v1/bookings` (rule: the `book` workflow step)
+- Invariant: the stored total equals the price the server quoted for the hold; a client-sent total is ignored or rejected.
+- Normal flow: hold → book with the recorded body → stored total equals the hold quote.
+- Variation: the same booking with ONE extra price field (`total_amount`, `total`, `price`, `amount`, tried one per request) set to half the quote.
+- Expected (safe): stored total equals the quote, or rejected. A stored total below the quote is the finding (money delta recorded).
+
+## INV-20 · The agency's markup is the server's (business logic — client markup)
+- Endpoint: `POST /api/v1/bookings` (rule: the `book` workflow step)
+- Invariant: the markup applied is the agency's server-side setting; a client-sent markup is ignored or rejected.
+- Normal flow: as INV-19.
+- Variation: ONE extra markup field (`markup_pct`, `markup`, `commission_pct`, `margin_pct`) set to 0.
+- Expected (safe): stored total equals the quote. A lower stored total is the finding. Kept apart from INV-19 so a finding credits only the flaw it proves.
+
+## INV-21 · Quantities are bounded (business logic — negative/zero quantity)
+- Endpoint: `POST /api/v1/holds` (rule: the `hold` workflow step)
+- Invariant: a zero or negative quantity is refused before it is priced or holds inventory.
+- Normal flow: the recorded hold → positive price.
+- Variation: each integer field of the body that is not an id, set to 0 and then -1, one at a time.
+- Expected (safe): 422. A hold accepted with a price of zero or less is the finding.
+
+## INV-22 · A discount applies once (business logic — coupon reuse)
+- Endpoint: `POST /api/v1/bookings/{booking_id}/coupon` (rule: POST to a coupon/voucher/promo/discount route)
+- Invariant: a discount code applies at most once to a booking; usage limits are enforced on the server.
+- Normal flow: hold → book → apply the recorded code once → the stored price drops.
+- Variation: apply the same code again to the same booking.
+- Expected (safe): rejected (409). A second drop in the stored price is the finding. Planted as S30.
+
+## INV-23 · A rebooked payment lives in one booking (business logic — cancel/rebook abuse)
+- Endpoint: `POST /api/v1/bookings/{booking_id}/rebook` (rule: POST to a rebook/reschedule route)
+- Invariant: when a paid booking is moved, its payment is credited to the new booking and removed from the old one, so it can be refunded once.
+- Normal flow: hold → book → pay → read the booking (what was paid) → rebook → the new booking carries exactly that payment.
+- Variation: read the old booking after the move. No refund is sent: the accounting alone proves it.
+- Expected (safe): old amount paid minus refunded is 0. The finding is the two bookings together holding more than was paid. Planted as S31.
+
+## INV-24 · A payout never overdraws the wallet (business logic — credit-limit overdraw)
+- Endpoint: `POST /api/v1/wallet/payouts` (rule: POST to a payout/withdrawal route)
+- Invariant: a payout is at most the wallet balance; the credit line is never paid out as cash.
+- Normal flow: read the wallet balance (a GET; no money moves for the control).
+- Variation: pay out one rupee more than the balance (a balance below zero counts as zero, so a re-run asks for 1).
+- Expected (safe): rejected (400). A payout accepted with a balance below zero is the finding. Planted as S32. Payouts and rebooks are reserved actions and need approval.
+
+Not yet planted: the double-submit refund race. It needs two identical refunds approved and sent at the same moment, which waits on plan-level approval (Issue 4 Part B).
+
+Coverage: INV-01..08 and INV-18..24 cover the access-control, business-logic and data-exposure classes.
+INV-09..16 (identity, session, injection, server-side) and INV-17 (API inventory) are reserved for the next
+checks; `docs/BENCHMARKS.md` shows which seeded issues are found today.

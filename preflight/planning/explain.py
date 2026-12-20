@@ -50,8 +50,25 @@ def explain(version: str, amap: dict[str, Any], graph: KnowledgeGraph | None, it
                 why = (f"no knowledge.yaml rule for {inv} ({kind}) matches this endpoint and no proposal "
                        "named it")
             row["skipped"].append({"invariant": inv, "check": check, "why": why})
+        row["access"] = _access(node, row["selected"])
         selected += len(row["selected"])
         skipped += len(row["skipped"])
         endpoints[f"{method} {path}"] = row
     return {"version": version, "summary": {"endpoints": len(endpoints), "selected": selected,
                                             "skipped": skipped}, "endpoints": endpoints}
+
+
+# Which kinds test which direction of access control.
+HORIZONTAL = {"tenant_isolation_read", "ownership_modify"}  # same role, another tenant
+VERTICAL = {"role_boundary", "mass_assignment"}  # a lower role, a privileged action
+
+
+def _access(node: dict[str, Any], selected: list[dict[str, str]]) -> dict[str, Any]:
+    """The endpoint's row of the ownership and role-permission table: who owns what it returns, which
+    roles were seen allowed or denied (from the journeys, crawl and logs in the knowledge graph), and which
+    selected checks test horizontal and vertical access on it. An empty list is a gap, shown as one."""
+    kinds = {s["id"]: CATALOGUE[base_id(s["id"])][0] for s in selected}
+    return {"owner": "tenant" if node.get("tenant_scoped") else None,
+            "roles_allowed": node.get("roles_allowed", []), "roles_denied": node.get("roles_denied", []),
+            "horizontal": sorted(i for i, k in kinds.items() if k in HORIZONTAL),
+            "vertical": sorted(i for i, k in kinds.items() if k in VERTICAL)}
