@@ -14,7 +14,8 @@ include = ["preflight*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-q"
+addopts = "-q -m 'not slow'"  # `pytest -m slow` (or `make soak`) runs the slow ones
+markers = ["slow: long-running soak tests, skipped by default"]
 
 [tool.ruff]
 line-length = 110

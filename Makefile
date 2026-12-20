@@ -1,7 +1,7 @@
 PY ?= python
 TARGET_PORT ?= 8000
 
-.PHONY: install test lint target data demo demo-live bench bench-perf clean
+.PHONY: install test lint target data demo demo-live bench bench-perf soak clean
 
 install:
 	$(PY) -m pip install -r requirements.txt
@@ -36,6 +36,10 @@ bench:
 RUNS ?= 3
 bench-perf:
 	$(PY) -m bench.perf --runs $(RUNS) $(if $(COMPARE),--compare $(COMPARE),)
+
+# 20 deploy cycles in one process: RSS, gateway overhead and the audit chain (several minutes).
+soak:
+	$(PY) -m pytest -m slow -s tests/test_soak.py
 
 clean:
 	rm -rf out out-perf .pytest_cache .ruff_cache
