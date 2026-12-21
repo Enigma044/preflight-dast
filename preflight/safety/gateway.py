@@ -90,6 +90,7 @@ DECISION_FILES = {
     "ownership": _PKG / "triage" / "ownership.yaml",
     "fixes": _PKG / "reporting" / "fixes.yaml",
     "knowledge": _PKG / "knowledge" / "knowledge.yaml",
+    "inventory": _PKG / "inventory" / "inventory.yaml",
 }
 USER_AGENT = "Preflight-DAST/0.1 (authorized test of synthetic target)"
 REPLAY_CACHE = 256  # responses kept for idempotent replay; used keys are remembered for the whole run

@@ -106,6 +106,7 @@ class Selector(_Strict):
     path_param: bool | None = None
     response_fields_any: tuple[str, ...] = ()
     role_split: bool | None = None
+    newer_version: bool | None = None  # the map has a newer version of the endpoint (Issue 8)
 
     @field_validator("methods")
     @classmethod
@@ -122,7 +123,8 @@ class Selector(_Strict):
     @model_validator(mode="after")
     def _not_empty(self) -> Selector:
         if not (self.steps or self.methods or self.path or self.path_param is not None
-                or self.response_fields_any or self.role_split is not None):
+                or self.response_fields_any or self.role_split is not None
+                or self.newer_version is not None):
             raise ValueError("an empty selector would match every endpoint")
         return self
 

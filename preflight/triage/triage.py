@@ -72,6 +72,9 @@ def impact_text(f: Finding, cfg: dict[str, Any] | None = None) -> str:
         parts.append("a low-privilege role can perform admin-only actions")
     if f.impact.get("data_exposure"):
         parts.append("sensitive fields exposed: " + ", ".join(f.impact.get("fields", [])[:6]))
+    if f.impact.get("unauthenticated"):  # INV-17
+        parts.append(f"an old API version answers with no login what {f.impact.get('current_version')} "
+                     "refuses (fields: " + ", ".join(f.impact.get("fields", [])[:6]) + ")")
     return "; ".join(parts) or "business rule violated"
 
 

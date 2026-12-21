@@ -27,6 +27,12 @@ BRIEF_BUG_IDS = ["S34", "S35", "S36", "S37", "S40"]
 SCENARIO_BUG_IDS += BRIEF_BUG_IDS
 # S41: the agency notices endpoint released in v1.2.0 (feature agency_notices) answers without a login.
 SCENARIO_BUG_IDS += ["S41"]
+# Issue 8, API inventory: S38 a retired supplier callback (/webhooks/supplier/v1) the gateway still routes
+# and that still accepts unsigned callbacks. The inventory report shows it as a zombie with a current version,
+# and INV-14 (unsigned_webhook) proves the unsigned callback with a ticket (public ground truth:
+# bench/scenarios.yaml).
+INVENTORY_BUG_IDS = ["S38"]
+SCENARIO_BUG_IDS += INVENTORY_BUG_IDS
 FEATURES = {
     "booking_documents": "GET /api/v1/bookings/{bid}/documents, released in v1.2.0",
     # the same endpoint shipped for the mobile app only: the web bundle does not call it

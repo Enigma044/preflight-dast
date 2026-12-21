@@ -16,6 +16,7 @@ BANNED_MODULES = {
     "httpcore", "h11", "h2", "httplib2", "http.server", "http.cookiejar", "socketserver", "ssl", "poplib",
     "imaplib", "nntplib", "xmlrpc", "webbrowser", "pycurl", "paramiko", "dns", "grpc", "pty", "runpy",
     "multiprocessing", "anthropic", "openai", "boto3",
+    "playwright", "selenium", "pyppeteer",  # a browser opens its own connections (tools/record_har.py)
 }
 BANNED_CALLS = {"os.system", "os.popen", "asyncio.open_connection", "asyncio.start_server"}
 # Functions that start a process or open a connection, however they were imported or looked up.

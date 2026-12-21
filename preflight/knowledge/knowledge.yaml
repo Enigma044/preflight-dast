@@ -97,6 +97,9 @@ applicability:
     - {methods: [POST], path: '/(payouts?|withdrawals?)$'}
   INV-25:
     - {steps: [booking_lifecycle.refund]}
+  # Issue 8: an old version of a read must refuse what its newer version refuses (S16, the v0 booking API)
+  INV-17:
+    - {methods: [GET], newer_version: true}
   INV-26:
     - {methods: [POST], path: '/auth/login$'}
   INV-27:

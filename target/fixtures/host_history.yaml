@@ -1,0 +1,27 @@
+# Synthetic DNS and certificate-transparency history for the local target (Issue 8). Not TBO data.
+# Snapshots over time, compared across deploys. partners-old.waypoint.test is a forgotten partner host: it
+# is in every snapshot but never in scope, so the inventory reports it as "found, not tested".
+synthetic: true
+note: Synthetic DNS and CT snapshots; reserved test domains and private addresses only.
+snapshots:
+  - taken: 2024-06-01
+    source: ct
+    hosts:
+      - {name: api.waypoint.test, address: 127.0.0.1}
+      - {name: legacy.waypoint.test, address: 127.0.0.1}
+      - {name: partners-old.waypoint.test, address: 10.20.0.15}
+  - taken: 2025-06-01
+    source: dns
+    hosts:
+      - {name: api.waypoint.test, address: 127.0.0.1}
+      - {name: legacy.waypoint.test, address: 127.0.0.1}
+      - {name: hooks.waypoint.test, address: 127.0.0.1}
+      - {name: partners-old.waypoint.test, address: 10.20.0.15}
+  - taken: 2026-11-01
+    source: dns
+    hosts:
+      - {name: api.waypoint.test, address: 127.0.0.1}
+      - {name: legacy.waypoint.test, address: 127.0.0.1}
+      - {name: hooks.waypoint.test, address: 127.0.0.1}
+      - {name: internal.waypoint.test, address: 127.0.0.1}
+      - {name: partners-old.waypoint.test, address: 10.20.0.15}

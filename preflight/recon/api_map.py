@@ -10,16 +10,20 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-# (?!v\d+$): API version segments such as v1 are not ids
+# Segments that look like ids but are not: API versions (v1), algorithm or encoding names (sha256, md5,
+# utf8) and years (/reports/2026/summary names a period, not a record).
+_NOT_ID = re.compile(r"^(?:v\d+|sha\d*|md\d|crc\d+|utf-?\d+|base\d+|(?:19|20)\d\d)$", re.IGNORECASE)
 _ID_SEGMENT = re.compile(
-    r"^(?!v\d+$)(?:[A-Za-z]{1,5}-\d+|[A-Za-z]{1,3}\d+|\d+|[0-9a-f]{12,}|tok_[0-9a-f]+)$"
+    r"^(?:[A-Za-z]{1,5}-\d+|[A-Za-z]{1,3}\d+|\d+|[0-9a-f]{12,}|tok_[0-9a-f]+"
+    r"|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
 )
 _PARAM = re.compile(r"\{[^}]+\}")
+_VERSION = re.compile(r"^v(\d+)$")
 
 
 def looks_like_id(value: str) -> bool:
-    """True for a value recon would template as a path id (``BK-1001``, ``C3``, ``u2``)."""
-    return bool(_ID_SEGMENT.match(value))
+    """True for a value recon would template as a path id (``BK-1001``, ``C3``, ``u2``, a UUID)."""
+    return bool(_ID_SEGMENT.match(value)) and not _NOT_ID.match(value)
 
 
 def id_shape(value: str) -> str:
@@ -35,27 +39,35 @@ def singular(word: str) -> str:
     return word
 
 
+def name_params(segments: list[str], is_param) -> str:
+    """Join path segments, naming each parameter after the segment before it: ``/bookings/{x}`` ->
+    ``/bookings/{booking_id}``. A parameter that follows another one is named after the last plain
+    segment with a number (``/files/{a}/{b}`` -> ``{file_id}``, ``{file_id_2}``), so no two share a name."""
+    out: list[str] = []
+    used: set[str] = set()
+    base = "id"
+    for seg in segments:
+        if not (seg and out and is_param(seg)):
+            out.append(seg)
+            if seg:
+                base = singular(seg) or "id"
+            continue
+        name, n = f"{base}_id", 2
+        while name in used:
+            name, n = f"{base}_id_{n}", n + 1
+        used.add(name)
+        out.append("{" + name + "}")
+    return "/".join(out)
+
+
 def templatize(path: str) -> str:
     """Replace id-like segments with ``{<previous segment singular>_id}``."""
-    path = path.split("?")[0]
-    out: list[str] = []
-    for seg in path.split("/"):
-        if seg and _ID_SEGMENT.match(seg) and out:
-            prev = out[-1]
-            out.append("{" + (singular(prev) if "{" not in prev else "id") + "_id}")
-        else:
-            out.append(seg)
-    return "/".join(out)
+    return name_params(path.split("?")[0].split("/"), looks_like_id)
 
 
 def normalize_js_template(path: str) -> str:
     """JS template literal ``/bookings/${id}/pay`` -> ``/bookings/{booking_id}/pay``."""
-    path = path.split("?")[0]
-    out: list[str] = []
-    for seg in path.split("/"):
-        out.append("{" + (singular(out[-1]) if out and "{" not in out[-1] else "id") + "_id}"
-                   if "${" in seg else seg)
-    return "/".join(out)
+    return name_params(path.split("?")[0].split("/"), lambda s: "${" in s)
 
 
 def placeholder(value: Any) -> Any:
@@ -70,8 +82,43 @@ def placeholder(value: Any) -> Any:
     return [] if isinstance(value, list) else {}
 
 
+def json_type(value: Any) -> str:
+    """The JSON Schema type of a value from a response (a type only: the value is never kept)."""
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    return {float: "number", str: "string", list: "array", dict: "object"}.get(type(value), "string")
+
+
 def path_params(template: str) -> list[str]:
     return [m[1:-1] for m in _PARAM.findall(template)]
+
+
+def current_version(key: str, keys: set[str]) -> str | None:
+    """The newest other version of an endpoint: ``GET /api/v0/x/{id}`` -> ``GET /api/v1/x/{id}``, or the
+    unversioned route a versioned one replaced (``POST /webhooks/supplier/v1`` ->
+    ``POST /webhooks/supplier``).
+    """
+    method, path = key.split(" ", 1)
+    segs = path.split("/")
+    for i, s in enumerate(segs):
+        if m := _VERSION.match(s):
+            newer = []
+            for other in keys:
+                om, op = other.split(" ", 1)
+                os_ = op.split("/")
+                same_rest = os_[:i] + os_[i + 1:] == segs[:i] + segs[i + 1:]
+                if om == method and len(os_) == len(segs) and same_rest:
+                    if (n := _VERSION.match(os_[i])) and int(n[1]) > int(m[1]):
+                        newer.append((int(n[1]), other))
+            if newer:
+                return max(newer)[1]
+            bare = f"{method} {'/'.join(segs[:i] + segs[i + 1:]) or '/'}"
+            if i == len(segs) - 1 and bare in keys:
+                return bare
+            return None
+    return None
 
 
 @dataclass
@@ -86,6 +133,7 @@ class Endpoint:
     examples: dict[str, set[str]] = field(default_factory=dict)  # path param -> example ids
     auth_seen: bool = False
     roles_seen: set[str] = field(default_factory=set)
+    response_types: dict[int, dict[str, str]] = field(default_factory=dict)  # status -> field -> JSON type
 
     @property
     def key(self) -> str:

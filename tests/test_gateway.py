@@ -212,9 +212,9 @@ def test_token_bucket_paces_requests(policy, tmp_path):
     for _ in range(10):
         gw.send("GET", f"{BASE}/a")
     assert clock.t == 0  # burst of 10 is free
-    for _ in range(5):
+    for _ in range(6):
         gw.send("GET", f"{BASE}/a")
-    assert clock.t == pytest.approx(1.0, abs=0.05)  # 5 more at 5 rps
+    assert clock.t == pytest.approx(1.0, abs=0.05)  # 6 more at 6 rps
 
 
 def test_rate_limit_wait_cap_refuses(policy, tmp_path):

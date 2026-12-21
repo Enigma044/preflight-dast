@@ -1,6 +1,6 @@
 # Public ground truth for the scenarios planted in target code after the 28 (target/bugs.py SCENARIO_BUG_IDS):
 # the event scenarios S29 and S41, the business-logic examples from the brief, S30-S33, and the brief's classes
-# that had no planted example, S34-S37 and S40.
+# that had no planted example, S34-S37 and S40, and the retired supplier callback S38 (zombie API).
 # Same schema as the private seeds/seeds.yaml. These count for precision and are reported on their own;
 # recall stays measured on the private seeds only.
 seeds:
@@ -70,3 +70,9 @@ seeds:
     method: GET
     endpoint: /api/v1/agency/notices
     kinds: [anonymous_access]
+  - id: S38
+    class: zombie_api
+    title: The retired supplier callback /webhooks/supplier/v1 is still routed and accepts unsigned callbacks
+    method: POST
+    endpoint: /webhooks/supplier/v1
+    kinds: [unsigned_webhook]

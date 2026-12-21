@@ -10,7 +10,7 @@ from typing import Any
 
 from preflight.safety.redaction import is_personal_key, is_sensitive_key
 
-from .api_map import ApiMap, placeholder, templatize
+from .api_map import ApiMap, json_type, placeholder, templatize
 
 _ROOT_URL = re.compile(r"^[a-z]+://[^/]+")
 _CREATED_ID = re.compile(r"^(?:[A-Za-z]{1,5}-\d+|[A-Za-z]{1,3}\d+|[0-9a-f]{12,})$")
@@ -154,6 +154,11 @@ def add_to_map(amap: ApiMap, steps: list[Step]) -> None:
         if s.role:
             ep.roles_seen.add(s.role)
             ep.response_fields.setdefault(s.role, set()).update(top_level_fields(s.resp))
+        if isinstance(s.resp, dict):  # names and JSON types of the top-level fields, for the OpenAPI schema
+            types = ep.response_types.setdefault(s.status, {})
+            for k, v in list(s.resp.items())[:100]:
+                if v is not None:
+                    types.setdefault(str(k), json_type(v))
         for k, v in s.query.items():  # a credential or personal value in a query is named, never kept
             values = ep.query_params.setdefault(k, set())
             if not (is_sensitive_key(k) or is_personal_key(k)):

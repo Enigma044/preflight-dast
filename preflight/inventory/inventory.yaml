@@ -1,0 +1,29 @@
+# Inventory policy: when the logs can prove a route unused, and how much active discovery may send for the
+# inventory. Integrity-checked with the other decision files: a change mid-run trips the kill switch.
+
+labels:
+  active_days: 30          # legitimate traffic this recent makes a route active (or shadow, if undocumented)
+  new_within_days: 30      # a route added this recently with no traffic yet is new, not unused
+
+# A route is called a zombie only when the access-log export can prove it was silent. Otherwise it is a
+# candidate zombie: the logs cannot tell "unused" from "not logged".
+window:
+  min_day_coverage: 0.95   # share of the export's days that have at least one row
+  max_gap_days: 2          # longest run of days with no rows at all
+  require_full_sampling: true   # a sampled export (sampling_rate < 1) cannot prove silence
+  max_bad_row_rate: 0.01   # share of lines that could not be read
+
+# Hidden-path probing: older versions and naming patterns guessed from known routes. GET only, through the
+# gateway, compared with what a route that cannot exist returns (the soft-404 baseline).
+probe:
+  max_candidates: 40
+  max_requests: 24
+  versions: [v0, v1, v2]
+  prefixes: [old, internal, test, beta, debug, admin]
+
+# Old front-end bundles and mobile builds named in the offline archive fixture, fetched from the target.
+archive:
+  max_bundles: 3
+
+# Not part of the API inventory: test-harness routes and front-end assets.
+exclude_paths: ['^/_', '^/$', '^/static/']

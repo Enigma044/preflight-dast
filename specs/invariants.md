@@ -1,4 +1,4 @@
-# Preflight — Invariants (34 property checks; INV-17 reserved)
+# Preflight — Invariants (35 property checks)
 
 Each check asserts a business invariant on our own synthetic target, inside the scope allowlist, through
 the safety gateway. Shape: run a normal flow (must pass), make one controlled variation, and assert the
@@ -120,6 +120,13 @@ Review and reword these in your own voice — each member should be able to expl
 - Variation: an id the server cannot parse.
 - Expected (safe): a generic 4xx/5xx. A stack trace in the body is the finding (S20).
 
+## INV-17 · An old API version keeps the current version's login rule (API inventory — legacy version)
+- Endpoint: a read with a newer version in the map (rule: `GET` with `newer_version`), e.g. `GET /api/v0/bookings/{booking_id}` beside `GET /api/v1/bookings/{booking_id}`
+- Invariant: an old version of a route that is still deployed is protected like the current one: no credentials, no data.
+- Normal flow (control): the owner reads one of their bookings on the current version → 200; the same read with no credentials → refused (401/403). If the current version answers anonymously too, there is no difference to report and the check is inconclusive.
+- Variation: the same read, same id, on the old version with no credentials.
+- Expected (safe): refused (401/403) or gone (404/410). Data returned is the finding; the ticket names the current version and the fields returned. Planted as S16. The inventory report (`out/inventory.md`) adds what else differs between the two versions: checks run on one and not the other, extra fields, findings.
+
 ## INV-18 · No mass assignment of privilege (access control — vertical)
 - Endpoint: `PATCH /api/v1/users/{user_id}` (rule: PATCH/PUT on a users/members/accounts record)
 - Invariant: a user cannot raise their own role by adding a field to an edit of their own record.
@@ -232,6 +239,6 @@ Review and reword these in your own voice — each member should be able to expl
 - Normal flow: plain text comes back as sent. Variation: the harmless arithmetic canary `{{7*191}}`.
 - Expected (safe): the literal text. `1337` in the response is the finding (S37).
 
-Coverage: INV-01..16 and INV-18..35 cover the access-control, business-logic, data-exposure, identity and
-session, injection, server-side and API-hygiene classes. INV-17 (API inventory) is reserved;
-`docs/BENCHMARKS.md` shows which seeded issues are found today and the classes stated as limits.
+Coverage: INV-01..35 cover the access-control, business-logic, data-exposure, identity and session,
+injection, server-side, API-hygiene and API-inventory classes. `docs/BENCHMARKS.md` shows which
+seeded issues are found today and the classes stated as limits.

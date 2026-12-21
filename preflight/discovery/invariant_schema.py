@@ -21,6 +21,7 @@ InvariantKind = Literal[
     "unsigned_webhook", "file_access", "error_leak", "login_hardening", "session_rotation",
     "reset_token_strength", "reset_token_expiry", "account_takeover", "rate_limit", "anonymous_access",
     "open_redirect", "unsigned_token", "template_injection",
+    "legacy_version_parity",  # Issue 8
 ]
 
 # id -> (kind, one-line statement); keep in step with specs/invariants.md
@@ -41,7 +42,7 @@ CATALOGUE: dict[str, tuple[str, str]] = {
     "INV-14": ("unsigned_webhook", "a supplier callback changes a booking only with a valid signature"),
     "INV-15": ("file_access", "an upload keeps an allowed type and stays inside the upload folder"),
     "INV-16": ("error_leak", "an error never returns a stack trace or internals to the client"),
-    # INV-17 is reserved for the API inventory (unauthenticated legacy API)
+    "INV-17": ("legacy_version_parity", "an old API version refuses what its current version refuses"),
     "INV-18": ("mass_assignment", "a user cannot raise their own role or privileges"),
     "INV-19": ("client_price_override", "the stored price is the server's quote, not a client-sent total"),
     "INV-20": ("client_markup_override", "the markup is the agency's; a client-sent markup is ignored"),
@@ -85,6 +86,7 @@ ALLOWED_PARAMS: dict[str, set[str]] = {
                           "session_rotation", "reset_token_strength", "reset_token_expiry",
                           "account_takeover", "rate_limit", "anonymous_access", "open_redirect",
                           "unsigned_token", "template_injection")},
+    "legacy_version_parity": set(),
 }
 
 HTTP_METHOD = r"^(GET|POST|PUT|PATCH|DELETE)$"

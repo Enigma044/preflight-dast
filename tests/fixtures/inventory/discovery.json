@@ -1,0 +1,46 @@
+{
+ "synthetic": true,
+ "note": "Synthetic discovery fixture for the Issue 8 inventory classifier. Invented routes, traffic and owners; not TBO telemetry.",
+ "anchor": "2026-11-19",
+ "log_export": {"synthetic": true, "from": "2026-08-22", "to": "2026-11-19", "sampling_rate": 1.0,
+                "covers": ["/api/", "/internal/", "/webhooks/"]},
+ "bundle_previous": ["POST /api/v1/auth/login", "GET /api/v1/bookings/{booking_id}"],
+ "bundle_current": ["POST /api/v1/auth/login", "GET /api/v1/bookings/{booking_id}",
+                    "GET /api/v1/bookings/{booking_id}/documents"],
+ "documented_spec": ["POST /api/v1/auth/login", "GET /api/v1/bookings/{booking_id}", "GET /api/v1/reports/{report_id}"],
+ "router_dump": [
+  {"method": "POST", "path": "/api/v1/auth/login"},
+  {"method": "GET", "path": "/api/v1/bookings/:bid"},
+  {"method": "GET", "path": "/api/v1/bookings/{bid}/documents"},
+  {"method": "GET", "path": "/api/v1/reports/{rid}"},
+  {"method": "GET", "path": "/api/v0/bookings/{bid}"},
+  {"method": "GET", "path": "/internal/debug/config"},
+  {"method": "POST", "path": "/webhooks/supplier"}
+ ],
+ "gateway_routes": [
+  {"path": "/api/", "upstream": "waypoint-api", "since": "2024-01-10"},
+  {"path": "/webhooks/supplier/v1", "methods": ["POST"], "upstream": "supplier-callbacks", "since": "2023-04-01"},
+  {"path": "/partner/v1/rates", "methods": ["GET"], "upstream": "partner-gateway", "since": "2024-02-01"}
+ ],
+ "services": [
+  {"name": "waypoint-api", "owner": "bookings-team", "environment": "local", "path_prefixes": ["/api/v1"]},
+  {"name": "waypoint-legacy", "owner": "bookings-team", "environment": "local", "path_prefixes": ["/api/v0"]},
+  {"name": "waypoint-internal", "owner": "platform-team", "environment": "local", "path_prefixes": ["/internal"]},
+  {"name": "supplier-callbacks", "owner": "supplier-integrations", "environment": "local", "path_prefixes": ["/webhooks"]}
+ ],
+ "traffic": [
+  {"method": "POST", "path": "/api/v1/auth/login", "days_ago": [0, 89, 1]},
+  {"method": "GET", "path": "/api/v1/bookings/BK-1001", "days_ago": [0, 89, 1]},
+  {"method": "GET", "path": "/api/v0/bookings/BK-1001", "days_ago": [35, 89, 4]},
+  {"method": "GET", "path": "/api/v0/bookings/BK-1002", "days_ago": [0, 6, 1], "source": "preflight"},
+  {"method": "GET", "path": "/internal/debug/config", "days_ago": [0, 89, 6]},
+  {"method": "POST", "path": "/webhooks/supplier", "days_ago": [0, 89, 3]},
+  {"method": "POST", "path": "/webhooks/supplier/v1", "days_ago": [40, 88, 6]},
+  {"method": "GET", "path": "/partner/v1/rates", "days_ago": [50, 80, 10]}
+ ],
+ "anonymous": {
+  "GET /internal/debug/config": {"status": 200, "fields": ["db", "deploy_token", "jwt_secret"]},
+  "GET /api/v0/bookings/{booking_id}": {"status": 200, "fields": ["customer", "id", "status", "total"]},
+  "GET /api/v1/bookings/{booking_id}": {"status": 401, "fields": []}
+ }
+}

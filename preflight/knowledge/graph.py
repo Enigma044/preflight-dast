@@ -7,7 +7,8 @@ holds names, shapes and statuses. It never holds credentials, tokens, emails or 
 
 * an endpoint keeps the version it was first seen in, and gets the current one as last seen;
 * an endpoint that disappears stays in the graph with ``present: false`` and ``removed_in``, as a
-  summary only (``REMOVED_KEEP``): its old attributes describe nothing that exists any more;
+  summary only (``REMOVED_KEEP``): its old attributes describe nothing that exists any more. If it comes
+  back, ``history`` keeps each removal and return;
 * active evidence (role crawl, introspection) from an earlier deploy is carried forward for an
   endpoint whose shape did not change, and says which deploy it came from;
 * the deployment list records what was added, removed or changed. Re-running the same version
@@ -39,7 +40,9 @@ ACTIVE_ATTRS = ("allowed_methods", "needs_auth", "auth_basis", "anonymous_access
                 "exists")
 ACTIVE_EDGES = frozenset({"can_call", "denied"})
 # What a removed endpoint keeps, so the file does not grow with every endpoint that ever existed.
-REMOVED_KEEP = ("kind", "name", "method", "path", "first_seen", "last_seen", "present", "removed_in")
+REMOVED_KEEP = ("kind", "name", "method", "path", "first_seen", "last_seen", "present", "removed_in",
+                "history")
+HISTORY_KEEP = 20  # removals and returns kept per endpoint
 
 
 class GraphError(ValueError):
@@ -239,6 +242,11 @@ def merge(previous: KnowledgeGraph | None, current: KnowledgeGraph, version: str
         node = merged.nodes[nid]
         node.update(first_seen=old.get("first_seen", version), last_seen=version, present=True)
         node.pop("removed_in", None)
+        gone = list(old.get("history", []))
+        if old.get("removed_in"):  # it came back: keep when it was gone, not only when it was first seen
+            gone.append({"removed_in": old["removed_in"], "returned_in": version})
+        if gone:
+            node["history"] = gone[-HISTORY_KEEP:]
         if not active and old and _params(prev, nid) == _params(current, nid):
             _carry_active(prev, merged, nid)
     for nid in set(prev.of_kind("endpoint")) - now:

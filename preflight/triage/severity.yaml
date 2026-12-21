@@ -36,6 +36,7 @@ base:
   open_redirect: medium         # phishing: a trusted link sends the user to another site
   unsigned_token: critical      # anyone can mint a partner token (alg none)
   template_injection: high      # the server evaluates text the client sent
+  legacy_version_parity: high   # an old API version still answers what the current one refuses
 money_over_inr: 10000           # a per-attempt money impact at or above this raises severity one level
 secret_field_regex: 'secret|jwt|key|token|password|card'   # exposed secrets raise severity one level
 assumed_exploits_per_day: 10    # used only to illustrate daily exposure; labelled as an assumption

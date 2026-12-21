@@ -52,6 +52,9 @@ RULE_PLANS = {
         "rebook_consistency", "POST", "/api/v1/bookings/{booking_id}/rebook", {}, "S31"),
     "INV-24@POST /api/v1/wallet/payouts": ("balance_floor", "POST", "/api/v1/wallet/payouts", {}, "S32"),
 }
+# Issue 8: the old version that still answers a read with no credentials, which the current one refuses (S16)
+RULE_PLANS["INV-17@GET /api/v0/bookings/{booking_id}"] = (
+    "legacy_version_parity", "GET", "/api/v0/bookings/{booking_id}", {}, "S16")
 VULNERABLE.update({inv: "finding" for inv in RULE_PLANS})
 SWITCH = {inv: spec[4] for inv, spec in RULE_PLANS.items()} | {"INV-06": "S11"}
 
@@ -64,7 +67,7 @@ def live(tmp_path_factory):
     port = free_port()
     for name in ("scope.yaml", "limits.yaml", "reserved_actions.yaml"):
         text = (SAFETY / name).read_text()
-        text = re.sub(r"- 8000", f"- {port}", text).replace("requests_per_second: 5",
+        text = re.sub(r"- 8000", f"- {port}", text).replace("requests_per_second: 6",
                                                             "requests_per_second: 500")
         text = text.replace("burst: 10", "burst: 500")
         (d / name).write_text(text)
@@ -325,18 +328,18 @@ def test_the_race_check_needs_plan_approvals(harness):
 
 
 def test_the_race_is_found_at_the_real_rate_limit(live, api_map_dict, tmp_path):
-    """The demo's gateway sends 5 requests a second (burst 10). The setup spends the burst, so without
-    waiting for the limiter the two copies left 0.2 s apart, wider than the race window, and the race was
+    """The demo's gateway sends 6 requests a second (burst 10). The setup spends the burst, so without
+    waiting for the limiter the two copies left 0.17 s apart, wider than the race window, and the race was
     missed. Both copies must still leave together, inside the race window, and both still count against
     the limit."""
     d, base = live
     slow = tmp_path / "limits.yaml"
     text = (d / "limits.yaml").read_text()
-    text = text.replace("requests_per_second: 500", "requests_per_second: 5")
+    text = text.replace("requests_per_second: 500", "requests_per_second: 6")
     slow.write_text(text.replace("burst: 500", "burst: 10"))
     gw = Gateway(out_dir=tmp_path / "out", scope_path=d / "scope.yaml", limits_path=slow,
                  reserved_path=d / "reserved_actions.yaml")
-    assert gw.limits.rps == 5
+    assert gw.limits.rps == 6
     stop = threading.Event()
 
     def person():

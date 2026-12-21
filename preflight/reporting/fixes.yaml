@@ -33,3 +33,4 @@ anonymous_access: "Put the session dependency on every new route (deny by defaul
 open_redirect: "Allow only local paths (one leading slash, no // or backslash) or an allow-list of hosts as a redirect destination."
 unsigned_token: "Pin the accepted algorithm (e.g. HS256) when verifying tokens and reject alg none and any unsigned token."
 template_injection: "Substitute placeholders from a fixed list of fields; never evaluate expressions or templates that a client sent."
+legacy_version_parity: "Decommission the old version (remove its route and its gateway entry) once its callers have moved; until then give it the same authentication and authorisation as the current version."

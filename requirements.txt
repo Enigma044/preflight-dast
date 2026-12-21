@@ -1,30 +1,45 @@
 # Exact versions of every package the project and its tests import, direct and transitive, so an
 # install today and one next month are the same. Tested on Python 3.12 and 3.14 (CI runs both).
 # Runtime: httpx, pyyaml, pydantic. Target and tests: fastapi, uvicorn, httpx2 (what
-# starlette.testclient uses; with plain httpx it warns), pytest, ruff.
+# starlette.testclient uses; with plain httpx it warns), pytest, ruff, and openapi-spec-validator
+# (dev only: tests check the emitted OpenAPI with it).
 # To upgrade: change a pin, install into a fresh venv, run `make lint test demo`, update this file.
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
+attrs==26.1.0
 certifi==2026.11.20
 click==8.5.1
 fastapi==0.168.3
 h11==0.16.0
-httpcore==1.0.9
 httpcore2==2.18.1
-httpx==0.29.0
+httpcore==1.0.9
 httpx2==2.18.1
+httpx==0.29.0
 idna==3.22
 iniconfig==2.3.1
+jsonschema-path==0.5.0
+jsonschema-specifications==2025.9.1
+jsonschema==4.26.0
+lazy-object-proxy==1.13.1
+openapi-schema-validator==0.9.0
+openapi-spec-validator==0.9.0
 opentelemetry-api==1.46.2
 packaging==26.4
+pathable==0.6.0
 pluggy==1.7.0
-pydantic==2.14.4
 pydantic-core==2.50.5
+pydantic-settings==2.16.4
+pydantic==2.14.4
 pygments==2.21.0
 pytest==9.2.0
+python-dotenv==1.2.4
 pyyaml==6.0.5
+referencing==0.37.0
+rfc3339-validator==0.1.4
+rpds-py==2026.9.1
 ruff==0.17.8
+six==1.17.0
 starlette==1.11.1
 truststore==0.10.5
 typing-extensions==4.16.0

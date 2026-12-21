@@ -18,6 +18,7 @@ from typing import Any
 import yaml
 
 from preflight.discovery.invariant_schema import CheckPlan
+from preflight.recon.api_map import current_version
 
 from .client import Exchange, Inconclusive
 from .flow import MONEY_KEY
@@ -466,7 +467,7 @@ def inv25_concurrent_refund(ctx: CheckContext, plan: CheckPlan, with_control: bo
             return _res(plan, False, False, [], "a repeated refund is not refused even one after the other "
                         "(see no_double_refund), so a race cannot be told apart", control=proof)
     req = ctx.flow.request_for(ctx.flow.prepare(idx, purpose=plan.invariant_id), idx)
-    # The gateway's rate limit spaces requests 1/rps apart once its burst is spent (0.2 s at 5/s), which is
+    # The gateway's rate limit spaces requests 1/rps apart once its burst is spent (0.17 s at 6/s), which is
     # wider than a race window. Wait until it has a token for each copy, so both leave together and both
     # are still counted against the limit.
     rps = float(getattr(getattr(ctx.client.gw, "limits", None), "rps", 0) or 0)
@@ -516,6 +517,41 @@ REGISTRY = {
     "balance_floor": inv24_balance_floor,
     "concurrent_refund": inv25_concurrent_refund,
 }
+
+
+# -- INV-17 an old API version keeps the current version's read rules (Issue 8) --------------------------
+def inv17_legacy_version_parity(ctx: CheckContext, plan: CheckPlan, with_control: bool) -> CheckResult:
+    """The same read on the old version and on the current one: the current version must refuse it with no
+    credentials (the control), and the old version is then sent the same read with no credentials."""
+    keys = {f"{e['method']} {e['path']}" for e in ctx.amap["endpoints"]}
+    current = current_version(f"{plan.method} {plan.endpoint}", keys)
+    if current is None:
+        raise Inconclusive(f"no newer version of {plan.endpoint} in the map to compare with")
+    cur_path = current.split(" ", 1)[1]
+    owner = ctx.account("admin", tenant=ctx.tenants()[0])
+    own_read, path_old, path_cur = None, plan.endpoint, cur_path
+    for cand in (ctx.examples(cur_path) + ctx.examples(plan.endpoint)) if "{" in cur_path else [""]:
+        path_cur = fill(cur_path, **{first_param(cur_path): cand}) if cand else cur_path
+        ex = ctx.call("GET", path_cur, token=ctx.login(owner).token, label="locate resource",
+                      actor=owner.name)
+        if ex.ok:
+            own_read = ex
+            path_old = fill(plan.endpoint, **{first_param(plan.endpoint): cand}) if cand else plan.endpoint
+            break
+    if own_read is None:
+        raise Inconclusive(f"no resource the owner can read on {cur_path}")
+    proof, control_ok = [], None
+    if with_control:  # the current version's rule: no credentials, no read
+        anon = ctx.call("GET", path_cur, label=f"normal: {cur_path} with no credentials is refused")
+        control_ok, proof = anon.status in (401, 403), [own_read, anon]
+    ex = ctx.call("GET", path_old, label=f"variation: the same read on {plan.endpoint} with no credentials")
+    body = ex.json()
+    leaked = ex.ok and isinstance(body, dict) and bool(body)
+    return _res(plan, leaked, control_ok, [ex], control=proof, unauthenticated=True, current_version=current,
+                fields=sorted(body)[:12] if leaked else [])
+
+
+REGISTRY["legacy_version_parity"] = inv17_legacy_version_parity  # Issue 8
 
 # Identity, injection, server-side and hygiene checks live in their own modules; imported last because they
 # use this module's neighbours (oracle, client) and nothing from here.

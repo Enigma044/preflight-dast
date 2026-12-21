@@ -5,7 +5,8 @@ crawler for such an app clicks through screens and lets the page fetch data; thi
 without a browser. For every configured persona (one per role in each tenant) it:
 
 1. logs in through the gateway;
-2. calls each GET the bundle advertises that needs no id (query values come from recorded traffic);
+2. calls each GET the bundle advertises that needs no id (query values come from recorded traffic),
+   then the GETs seen only in recorded traffic or the access logs;
 3. follows ids found in *its own* responses into GET routes that take an id of the same shape, or
    an id returned under the parameter's own name (``tenant_id`` from ``/me``).
 
@@ -85,18 +86,22 @@ def crawl(client: ApiClient, accounts: list[Account], amap: ApiMap, max_requests
     if login is None:
         report.notes.append("no login endpoint in the map; role crawl skipped")
         return report
-    ui_reads = sorted((e for e in amap.endpoints.values()
-                       if e.method == "GET" and "js" in e.sources and not _forbidden(e.path)),
-                      key=lambda e: e.path)
+    # the UI's reads first; with the budget left, reads seen only in recorded traffic or the access logs
+    # (old versions, internal tools): they exist for someone, so a persona's view of them is evidence too
+    reads = sorted((e for e in amap.endpoints.values()
+                    if e.method == "GET" and e.sources & {"js", "har", "logs"} and not _forbidden(e.path)),
+                   key=lambda e: e.path)
+    ui_reads = [e for e in reads if "js" in e.sources]
+    groups = (ui_reads, [e for e in reads if "js" not in e.sources])
     shapes = {e.path: {p: {id_shape(x) for x in e.examples.get(p, ())} for p in path_params(e.path)}
-              for e in ui_reads}
+              for e in reads}
     for acct in sorted(accounts, key=lambda a: a.name):
-        _crawl_one(client, acct, login.path, ui_reads, shapes, report, max_requests_per_persona,
+        _crawl_one(client, acct, login.path, groups, shapes, report, max_requests_per_persona,
                    max_ids_per_template)
     return report
 
 
-def _crawl_one(client: ApiClient, acct: Account, login_path: str, ui_reads: list, shapes: dict,
+def _crawl_one(client: ApiClient, acct: Account, login_path: str, groups: tuple, shapes: dict,
                report: CrawlReport, budget: int, id_limit: int) -> None:
     spent = 1
     try:
@@ -117,10 +122,22 @@ def _crawl_one(client: ApiClient, acct: Account, login_path: str, ui_reads: list
     ids: dict[str, list[str]] = {}  # shape -> ids seen in this persona's own responses
     by_key: dict[str, list[str]] = {}  # field name -> ids returned under that name
     done: set[str] = set()
+    for group in groups:
+        spent = _walk(client, acct, token, tenant_id, group, shapes, report, spent, budget, id_limit,
+                      ids, by_key, done)
+    if spent >= budget:
+        report.notes.append(f"{acct.name}: crawl budget of {budget} requests spent")
+    report.requests += spent
+
+
+def _walk(client: ApiClient, acct: Account, token: str, tenant_id: str, reads: list, shapes: dict,
+          report: CrawlReport, spent: int, budget: int, id_limit: int, ids: dict[str, list[str]],
+          by_key: dict[str, list[str]], done: set[str]) -> int:
+    """Call ``reads`` until nothing new is reachable or the budget is spent. Returns the requests spent."""
     progress = True
     while progress and spent < budget:
         progress = False
-        for ep in ui_reads:
+        for ep in reads:
             params = {q: sorted(v)[0] for q, v in ep.query_params.items() if v}
             if len(params) != len(ep.query_params):
                 continue  # a query value we never saw: guessing one is not crawling
@@ -146,6 +163,4 @@ def _crawl_one(client: ApiClient, acct: Account, login_path: str, ui_reads: list
                             ids[id_shape(s)].append(s)
                         if key and s not in by_key.setdefault(key, []):
                             by_key[key].append(s)
-    if spent >= budget:
-        report.notes.append(f"{acct.name}: crawl budget of {budget} requests spent")
-    report.requests += spent
+    return spent

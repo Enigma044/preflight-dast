@@ -427,7 +427,7 @@ def test_kill_after_approval_is_spent_still_stops_the_send(rig, monkeypatch):
 
 # -- rate limit --------------------------------------------------------------------------------
 def test_rate_limit_holds_under_parallel_callers(policy, tmp_path):
-    edit(policy / "limits.yaml", ("requests_per_second: 5", "requests_per_second: 0.001"),
+    edit(policy / "limits.yaml", ("requests_per_second: 6", "requests_per_second: 0.001"),
          ("max_wait_seconds: 30", "max_wait_seconds: 1"), ("max_concurrency: 2", "max_concurrency: 8"))
     rig, refused = Rig(policy, tmp_path), []
 

@@ -37,6 +37,7 @@ from .checks import (
     inv06_valid_transitions,
     inv07_ownership_modify,
     inv08_no_sensitive_exposure,
+    inv17_legacy_version_parity,
     inv18_mass_assignment,
     inv19_client_price_override,
     inv20_client_markup_override,
@@ -340,6 +341,15 @@ _SPECS = [
         "the response holds the result (1337) instead of the text", ("canary response",), "read", (),
         inv35_template_injection),
 ]
+# Issue 8, API inventory
+_SPECS.append(CheckSpec(
+    "CHK-17", "legacy_version_parity", "zombie_api", ("INV-17",), frozenset({"GET"}),
+    ("a newer version of the endpoint in the map", "an id the owner can read on the newer version"),
+    "the newer version refuses the read with no credentials; its owner can read it",
+    {"CHK-17.v1": "the same read on the old version with no credentials"},
+    "the old version answers the read", ("owner read and refused anonymous read on the current version",
+                                         "anonymous read on the old version"),
+    "read", (), inv17_legacy_version_parity, target_sends=(1, 1)))
 
 CHECKS: dict[str, CheckSpec] = {s.id: s for s in _SPECS}
 BY_KIND: dict[str, CheckSpec] = {s.kind: s for s in _SPECS}

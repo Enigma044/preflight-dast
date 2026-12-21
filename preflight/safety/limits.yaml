@@ -1,6 +1,6 @@
 # Rate limiting, health backoff and request caps. Integrity-checked like scope.yaml.
 rate_limit:
-  requests_per_second: 5
+  requests_per_second: 6  # at most 6: the refund race test needs 1/rps above the target's 0.15 s race window
   burst: 10
   max_wait_seconds: 30      # longer waits are refused, not queued
 health:

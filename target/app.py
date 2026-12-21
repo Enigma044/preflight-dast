@@ -807,3 +807,38 @@ async def debug_config():
         fail(404, "not found")
     return {"db": "sqlite:///:memory:", "supplier_webhook_key": SUPPLIER_SECRET.decode(),
             "jwt_secret": "synthetic-jwt-secret", "deploy_token": DEPLOY_TOKEN}
+
+
+# ------------------------------------------------- Issue 8: retired routes still deployed (inventory)
+# The Android app was decommissioned, but its last build is still on the static host. It calls the v0
+# booking API, which no current client uses.
+MOBILE_JS = """// Waypoint Android 1.4.0 (decommissioned build, synthetic)
+const API = "/api/v0";
+const call = (m, p) => fetch(API + p, {method: m, headers: auth()});
+export const login = (body) => fetch("/api/v1/auth/login", {method: "POST", body: JSON.stringify(body)});
+export const bookingDetail = (id) => call("GET", `/bookings/${id}`);
+"""
+
+
+@app.get("/static/mobile/waypoint-android-1.4.0.js", response_class=PlainTextResponse)
+async def old_mobile_build():
+    return PlainTextResponse(MOBILE_JS, media_type="application/javascript")
+
+
+@app.post("/webhooks/supplier/v1")
+async def supplier_webhook_v1(request: Request):
+    """The supplier callback before signatures, retired for /webhooks/supplier but still routed."""
+    if not vulnerable("S38"):  # S38: the retired callback still answers and takes unsigned status updates
+        return JSONResponse({"error": "gone"}, status_code=410)
+    try:
+        data = json.loads(await request.body())
+    except ValueError:
+        fail(400, "bad payload")
+    if not (isinstance(data, dict) and isinstance(data.get("booking_id"), str)
+            and isinstance(data.get("supplier_status", ""), str)):
+        fail(400, "bad payload")
+    b = world.bookings.get(data["booking_id"]) or fail(400, "bad payload")
+    b["supplier_status"] = data.get("supplier_status", "confirmed")
+    if b["supplier_status"] == "confirmed" and b["status"] == "pending_payment":
+        b["status"] = "paid"  # as on the current callback before S14's fix: an unsigned callback marks it paid
+    return {"ok": True}

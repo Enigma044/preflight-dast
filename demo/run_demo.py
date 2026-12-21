@@ -36,7 +36,7 @@ from preflight.safety.approval import ApprovalQueue, PlanApprovals  # noqa: E402
 from preflight.safety.errors import GatewayError  # noqa: E402
 from preflight.ui import decisions  # noqa: E402  (records each invariant decision on the audit chain)
 from target import gen_data  # noqa: E402
-from target.bugs import BRIEF_BUG_IDS, BUG_IDS, LOGIC_BUG_IDS  # noqa: E402
+from target.bugs import BRIEF_BUG_IDS, BUG_IDS, INVENTORY_BUG_IDS, LOGIC_BUG_IDS  # noqa: E402
 from target.store import DEPLOY_TOKEN  # noqa: E402
 
 TARGET = "http://127.0.0.1:8000"
@@ -123,13 +123,13 @@ def developer(orch, delay: float) -> None:
     deploy("v1.1.0", "fixed", reset=False)
     say("developer", "v1.1.0 deployed (every planted bug fixed)")
     wait_cycles(orch, 2)
-    deploy("v1.2.0", "vulnerable", reset=False, patched=tuple(BUG_IDS + LOGIC_BUG_IDS + BRIEF_BUG_IDS),
+    deploy("v1.2.0", "vulnerable", reset=False, patched=tuple(BUG_IDS + LOGIC_BUG_IDS + BRIEF_BUG_IDS + INVENTORY_BUG_IDS),
            features=FEATURE)
     say("developer", "v1.2.0 deployed: new GET /api/v1/bookings/{id}/documents and GET /api/v1/agency/notices "
         "(each has a planted bug)")
     wait_cycles(orch, 3)
     deploy("v1.3.0", "vulnerable", reset=False,
-           patched=tuple(b for b in BUG_IDS if b != "S08") + ("S29", "S41", *BRIEF_BUG_IDS,
+           patched=tuple(b for b in BUG_IDS if b != "S08") + ("S29", "S41", *BRIEF_BUG_IDS, *INVENTORY_BUG_IDS,
                                                                *(b for b in LOGIC_BUG_IDS if b != "S33")),
            features=FEATURE)
     say("developer", "v1.3.0 deployed: documents and notices fixed, but a refactor brought S08 back and put a payment "
@@ -243,6 +243,9 @@ def main() -> int:
               f" (deliberate attempt: {shown.get('out_of_scope', 'not made')})")
         print(f" kill switch                    {shown.get('kill', 'not used (--manual)')}")
         print(f" audit chain valid              {saf['audit_chain_ok']} ({saf['audit_entries']} entries)")
+        inv = orch.rs.data.get("inventory_summary") or {}  # Issue 8: out/inventory.md
+        print(f" API inventory                  {', '.join(f'{k} {v}' for k, v in inv.get('labels', {}).items())}"
+              f"; hosts found, not tested: {', '.join(inv.get('hosts_not_tested', [])) or 'none'}")
         report = "docs/BENCHMARKS.md" if res["ground_truth"] else "docs/BENCHMARKS.md (committed; not rewritten)"
         print(f" tickets: out/tickets/*.md  | report: {report}  | audit: out/audit.jsonl")
         print(" metrics: out/metrics.json   | compare runs: make bench-perf")

@@ -40,6 +40,7 @@ from preflight.triage.triage import triage
 from . import watcher
 from .config import Config
 from .events import EventLog
+from .inventory import InventoryKeeper
 from .knowledge import KnowledgeKeeper
 from .pipeline import Recon, build_map
 from .signals import LogTail, error_spikes, hosts, known_endpoints, new_routes
@@ -55,6 +56,7 @@ class Orchestrator:
         self.rulebook = Rulebook(cfg.out_dir / "rulebook.json")
         self.tickets = TicketStore(cfg.out_dir)
         self.knowledge = KnowledgeKeeper(cfg, self.client)
+        self.inventory = InventoryKeeper(cfg, self.client)
         self.safety = SafetyCounters(gateway)
         self.plans: dict[str, CheckPlan] = {}
         self.recon: Recon | None = None
@@ -317,9 +319,8 @@ class Orchestrator:
     def _map(self) -> None:
         self._to("MAPPING", "building the API map from the bundle, recorded journeys and logs (no spec)")
         self.access.skip_to_end()  # the map reads the log up to here; the tail watches what comes after
-        self.recon = build_map(self.cfg, self.client)
-        (self.cfg.out_dir / "openapi.json").write_text(
-            json.dumps(self.recon.openapi, indent=1), encoding="utf-8")
+        self.recon = build_map(self.cfg, self.client, self.inventory,
+                               self.snapshot.version if self.snapshot else "")
         counts: dict[str, int] = {}
         for lab in self.recon.labels:
             counts[lab.label] = counts.get(lab.label, 0) + 1
@@ -391,6 +392,7 @@ class Orchestrator:
                              changed=len(last["changed"]))
         self.graph = graph
         self.rs.set(knowledge=graph.summary())
+        self._write_inventory()
         self._to("MAPPING", f"knowledge graph {'with role crawl and introspection ' if active else ''}"
                             f"for {last['version']}: {len(graph.nodes)} nodes, {len(graph.edges)} edges; "
                             f"{len(last['added'])} added, {len(last['removed'])} removed, "
@@ -409,7 +411,35 @@ class Orchestrator:
         if self.knowledge.active_due():
             self._to("MAPPING", "discovering per role: crawling as each persona and introspecting routes "
                                 "(GET and OPTIONS only)")
+            assert self.recon is not None and self.snapshot is not None
+            self._to("MAPPING", "inventory discovery: probing guessed older versions and fetching the old "
+                                "bundles the archive names (GET only, budgeted)")
+            self.inventory.active(self.recon.amap, self.snapshot.version)
+            self.recon.labels = self.inventory.classify(self.recon.amap)  # with what the probe found
             self._update_knowledge(active=True)
+        else:
+            self._write_inventory()  # the check verdicts of this deploy go into the report
+
+    def _write_inventory(self) -> None:
+        """out/inventory.json, out/inventory.md and out/openapi.json. Best effort: never ends the cycle."""
+        if self.recon is None:
+            return
+        checks = []
+        for iid, c in self.checks.items():
+            plan = self.plans.get(iid)
+            method = plan.method if plan else (iid.split("@", 1)[1].split(" ", 1)[0] if "@" in iid else "")
+            checks.append({"id": iid, "kind": c["check"], "method": method, "endpoint": c["endpoint"],
+                           "status": (c.get("latest") or c)["status"]})
+        try:
+            rep = self.inventory.write(self.recon.amap, self.graph, checks,
+                                       self.snapshot.version if self.snapshot else "")
+        except KillSwitchEngaged:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the report is best effort
+            self.rs.event(self.state, f"inventory report not written: {type(exc).__name__}: {exc}"[:300])
+            return
+        hosts = [h["host"] for h in rep["hosts"] if h["status"].startswith("found, not tested")]
+        self.rs.set(inventory_summary={"labels": rep["summary"], "hosts_not_tested": hosts})
 
     def _await_confirmation(self, strict: bool) -> None:
         """Wait for a person to decide on the open proposals. On the first deploy nothing can run
