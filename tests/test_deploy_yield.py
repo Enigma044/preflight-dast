@@ -222,10 +222,15 @@ def test_a_deploy_during_the_role_crawl_is_detected_within_two_seconds_and_the_c
     entries = [json.loads(x) for x in gw.audit.path.read_text().splitlines()]
     paused = [e for e in entries if e["data"].get("action") == "discovery_paused"]
     assert len(paused) == 1 and "v1.1.0" in paused[0]["data"]["reason"]
-    logins = [e["data"]["actor"] for e in entries if e["event"] == "request"
+    logins = [(e["seq"] < paused[0]["seq"], e["data"]["actor"]) for e in entries if e["event"] == "request"
               and e["data"].get("purpose", "").startswith("discovery: crawl: login")]
-    # acme_admin finished before the deploy and is not crawled again; acme_agent was cut short and redone
-    assert logins.count("acme_admin") == 1 and logins.count("acme_agent") == 2
+    before = [actor for early, actor in logins if early]
+    after = [actor for early, actor in logins if not early]
+    # acme_admin finished before the deploy and is not crawled again; acme_agent was cut short and redone in
+    # full. Where it was cut depends on when the next version poll falls due (at most every 0.5 s): before
+    # its login (1 login in all) or after it (2 logins). Both are right; the test must not depend on which.
+    assert before.count("acme_admin") == 1 and "acme_admin" not in after
+    assert before.count("acme_agent") <= 1 and after.count("acme_agent") == 1
     assert orch.knowledge.active_runs == 1 and not orch.knowledge.paused
     graph = orch.graph
     assert "carried on from where a deploy interrupted it" in " ".join(graph.deployments[-1]["notes"])
