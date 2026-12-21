@@ -36,6 +36,7 @@ class Run:
     live: dict[int, Exchange] = field(default_factory=dict)  # step index -> live exchange
     ids: dict[str, str] = field(default_factory=dict)  # recorded id -> live id
     tokens: dict[str, str] = field(default_factory=dict)  # session e-mail -> live token
+    reused: set[str] = field(default_factory=set)  # sessions whose token came from an earlier login
 
 
 @dataclass
@@ -54,6 +55,11 @@ def _obj(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _token(ex: Exchange) -> str:
+    token = _obj(ex.json()).get("token", "")
+    return token if isinstance(token, str) else ""
+
+
 class Flow:
     def __init__(self, client: ApiClient, steps: list[Step]):
         self.client, self.steps = client, steps
@@ -62,6 +68,11 @@ class Flow:
                       for s in steps]
         self._resp = [set(_strings(s.resp)) & self.created if s.method != "GET" else set()
                       for s in steps]
+        # session e-mail -> the live login. One login per account is reused by every setup, instead of
+        # one per setup. A Flow lives for one deploy cycle, so a new deploy starts with fresh logins.
+        self._sessions: dict[str, Exchange] = {}
+        self._issued: dict[str, str] = {}  # every token a setup login got -> session e-mail
+        self._login_step: dict[str, int] = {}  # session e-mail -> its recorded login step
 
     # -- finding steps -------------------------------------------------------------------------
     def find(self, method: str, template: str) -> int:
@@ -109,25 +120,68 @@ class Flow:
 
     # -- running ---------------------------------------------------------------------------------
     def prepare(self, target: int, skip: Iterable[tuple[str, str]] = (), purpose: str = "") -> Run:
-        """Replay the target's prerequisites live, except steps named in ``skip``."""
+        """Replay the target's prerequisites live, except steps named in ``skip``.
+
+        A login step reuses the account's login from an earlier setup in this cycle. If a step then gets
+        a 401 with that reused token (the session expired or was ended), the account logs in once more
+        and the step is retried once. A 401 to a fresh token is the answer."""
         run, skipped = Run(), set(skip)
         for i in self.closure(target):
             s = self.steps[i]
             if i == target or (s.method, s.template) in skipped:
                 continue
-            is_login = s.path.endswith("/auth/login")
-            ex = self.client.call(
-                s.method, self._sub(run, s.path), token=None if is_login else run.tokens.get(s.session),
-                json=self._sub(run, s.body), label=f"setup: {s.method} {s.template}",
-                actor=s.session or "", purpose=purpose)
+            if s.path.endswith("/auth/login"):
+                self._login(run, i, purpose)
+                continue
+            ex = self._send(run, i, purpose)
+            if ex.status == 401 and s.session in run.reused and (j := self._login_for(i)) is not None:
+                self._login(run, j, purpose, fresh=True)
+                ex = self._send(run, i, purpose)
             if not ex.ok:
                 raise Inconclusive(f"setup step {s.method} {s.template} returned {ex.status}")
             run.live[i] = ex
             self._learn(run, s.resp, ex.json())
-            if is_login:
-                token = _obj(ex.json()).get("token", "")
-                run.tokens[s.session or ""] = token if isinstance(token, str) else ""
         return run
+
+    def _send(self, run: Run, i: int, purpose: str) -> Exchange:
+        s = self.steps[i]
+        return self.client.call(
+            s.method, self._sub(run, s.path), token=run.tokens.get(s.session or ""),
+            json=self._sub(run, s.body), label=f"setup: {s.method} {s.template}",
+            actor=s.session or "", purpose=purpose)
+
+    def _login(self, run: Run, i: int, purpose: str, *, fresh: bool = False) -> None:
+        s = self.steps[i]
+        who = s.session or ""
+        ex = None if fresh else self._sessions.get(who)
+        if ex is None:
+            ex = self.client.call(s.method, self._sub(run, s.path), token=None, json=self._sub(run, s.body),
+                                  label=f"setup: {s.method} {s.template}", actor=who, purpose=purpose)
+            if not ex.ok:
+                self._sessions.pop(who, None)
+                raise Inconclusive(f"setup step {s.method} {s.template} returned {ex.status}")
+            self._sessions[who] = ex
+            self._issued[_token(ex)] = who
+            self._login_step[who] = i
+            run.reused.discard(who)
+        else:
+            run.reused.add(who)
+        run.live[i] = ex
+        self._learn(run, s.resp, ex.json())
+        run.tokens[who] = _token(ex)
+
+    def session_of(self, token: str) -> str | None:
+        """The session (e-mail) whose setup login issued ``token``, or None for any other token."""
+        return self._issued.get(token)
+
+    def renew(self, token: str) -> str:
+        """A working token for the session that ``token`` came from: the newer one if a setup already
+        logged in again, otherwise one fresh login."""
+        who = self._issued[token]
+        current = self._sessions.get(who)
+        if current is None or _token(current) == token:
+            self._login(Run(), self._login_step[who], "renew an expired setup login", fresh=True)
+        return _token(self._sessions[who])
 
     def request_for(self, run: Run, idx: int) -> Request:
         s = self.steps[idx]
