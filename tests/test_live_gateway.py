@@ -1,11 +1,8 @@
 """End-to-end: gateway -> real HTTP -> running synthetic target, with the safety rules biting."""
 
 import re
-import threading
-import time
 
 import pytest
-import uvicorn
 
 from preflight.safety.audit import AuditLog
 from preflight.safety.gateway import ApprovalRequired, Gateway, ScopeViolation
@@ -14,7 +11,7 @@ from target import bugs
 from target.app import app
 from target.identity import CONFIG
 from target.store import PASSWORD, persona_password, victim_email, world
-from tests.conftest import free_port
+from tests.conftest import free_port, start_server
 
 
 @pytest.fixture
@@ -22,13 +19,7 @@ def live(policy, tmp_path):
     port = free_port()
     scope = policy / "scope.yaml"
     scope.write_text(re.sub(r"- 8000", f"- {port}", scope.read_text()))
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    for _ in range(100):
-        if server.started:
-            break
-        time.sleep(0.05)
+    server, thread = start_server(app, port)
     gw = Gateway(
         out_dir=tmp_path / "out",
         scope_path=scope,

@@ -29,6 +29,9 @@ from preflight.safety.gateway import (
 from preflight.safety.redaction import redact_json, redact_text, redact_url
 
 APPROVAL_ROUNDS = 2  # human decisions one call may wait for: the first, and one re-filed approval
+# How often a wait for a human decision looks at the approval queue (a small file read). A human decides
+# in seconds; at 0.2 s the polling alone added a tenth of a second on average to every approved request.
+APPROVAL_POLL_S = 0.05
 
 
 class Inconclusive(Exception):
@@ -39,6 +42,10 @@ class Blocked(Inconclusive):
     """A safety rule stopped the check: an approval was denied or not given in time, the destination is out
     of scope, or the policy refused the request. The verifier reports ``blocked_by_policy``, never a verdict
     about the target."""
+
+
+class DeployPending(Exception):  # noqa: N818 - it is a signal, not an error
+    """A new deploy is waiting. Discovery stops before its next request and yields to it."""
 
 
 @dataclass
@@ -87,6 +94,7 @@ class ApiClient:
         self.plan_approvals = plan_approvals
         self._plan: str | None = None  # the check plan the calls belong to
         self._plan_approval: str | None = None  # the granted plan approval they may ask to be covered by
+        self._pending: Callable[[], str | None] | None = None  # see ``yielding``
         # While a trial is recorded for its reproduction: (exchange, token, extra headers) per call. In memory
         # only; ``preflight.execution.repro`` turns it into steps with every secret replaced.
         self.transcript: list[tuple[Exchange, str | None, dict[str, str]]] | None = None
@@ -95,6 +103,8 @@ class ApiClient:
              params: dict[str, Any] | None = None, label: str = "", actor: str = "",
              purpose: str = "", headers: dict[str, str] | None = None) -> Exchange:
         """``headers``: extra request headers (a mailbox key, a partner token); ``token`` wins over them."""
+        if self._pending is not None:
+            self._yield_if_pending()
         url = self.base + path
         extra = dict(headers or {})
         headers = {**extra, **({"Authorization": f"Bearer {token}"} if token else {})}
@@ -124,6 +134,27 @@ class ApiClient:
         if self.transcript is not None:
             self.transcript.append((ex, token, extra))
         return ex
+
+    @contextlib.contextmanager
+    def yielding(self, pending: Callable[[], str | None]) -> Iterator[None]:
+        """Inside, each call first asks ``pending`` whether a new deploy is waiting; when it names one, the
+        call raises DeployPending instead of sending. Discovery runs inside this, so a deploy is never
+        blocked by it. ``pending`` may itself call the target (a cheap version poll): those calls are not
+        checked again."""
+        outer, self._pending = self._pending, pending
+        try:
+            yield
+        finally:
+            self._pending = outer
+
+    def _yield_if_pending(self) -> None:
+        pending, self._pending = self._pending, None  # the check may send a request of its own
+        try:
+            why = pending()
+        finally:
+            self._pending = pending
+        if why:
+            raise DeployPending(why)
 
     @contextlib.contextmanager
     def under_plan(self, plan: str, request: dict[str, Any] | None = None,
@@ -161,7 +192,7 @@ class ApiClient:
                 self.gw.audit.append("approval_denied", approval_id=approval_id, denied_by=rec["decided_by"],
                                      reason=rec.get("reason", ""), plan=rec["binding"]["plan"])
                 raise Blocked(f"plan approval {approval_id} denied: {rec.get('reason', '')}")
-            self._sleep(0.2)
+            self._sleep(APPROVAL_POLL_S)
         raise Blocked(f"plan approval {approval_id} not decided within {self.approval_wait_s:.0f}s")
 
     def _wait(self, approval_id: str, label: str) -> str:
@@ -177,5 +208,5 @@ class ApiClient:
                 self.gw.audit.append("approval_denied", approval_id=approval_id, denied_by=rec["decided_by"],
                                      reason=rec.get("reason", ""))
                 raise Blocked(f"approval {approval_id} denied: {rec.get('reason', '')}")
-            self._sleep(0.2)
+            self._sleep(APPROVAL_POLL_S)
         raise Blocked(f"approval {approval_id} not decided within {self.approval_wait_s:.0f}s")

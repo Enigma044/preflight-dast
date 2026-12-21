@@ -549,3 +549,48 @@ def test_a_rollback_is_one_more_deploy_and_keeps_where_the_version_came_from():
     first = nxt.nodes["deployment:v1.0.0"]
     assert first["previous"] is None and first["bundle"] == "b1"
     assert nxt.nodes["deployment:v1.2.0"]["previous"] == "v1.0.0"
+
+
+def test_the_keeper_reads_the_stored_graph_once_and_saves_what_reading_it_every_time_would(evidence, tmp_path,
+                                                                                          monkeypatch):
+    """Issue 3: the passive and the active pass of a deploy share one load; the keeper merges into the graph
+    it saved last while the file is still that save. Each saved file is byte for byte what reading the file
+    back before every merge gives, and a file replaced meanwhile is read again."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from preflight.orchestrator import knowledge
+    from preflight.orchestrator.knowledge import KnowledgeKeeper
+
+    policy = load_policy()
+    ev2 = Evidence(evidence.amap, evidence.labels, evidence.steps, evidence.accounts,
+                   routes=evidence.routes[:-3], inventory=evidence.inventory)
+    plan = [("v1.0.0", evidence, False), ("v1.0.0", evidence, True), ("v2.0.0", ev2, False),
+            ("v2.0.0", ev2, True), ("v3.0.0", evidence, False), ("v3.0.0", evidence, True)]
+    when = datetime(2026, 12, 21, tzinfo=UTC)
+    monkeypatch.setattr(knowledge, "datetime", SimpleNamespace(now=lambda tz: when))
+    keeper = KnowledgeKeeper(SimpleNamespace(out_dir=tmp_path / "keeper", accounts=[]), client=None,
+                             policy=policy)
+    keeper.path.parent.mkdir()
+    monkeypatch.setattr(keeper, "_routes", lambda version, notes: [])
+    monkeypatch.setattr(keeper, "_inventory", lambda notes: None)
+    monkeypatch.setattr(keeper, "active", lambda recon, routes, notes: (None, None))
+    real_load, loads = KnowledgeGraph.load, []
+
+    def counting_load(path):
+        loads.append(path)
+        return real_load(path)
+
+    ref = tmp_path / "ref.json"
+    recon = SimpleNamespace(amap=None, labels=None, steps=None)
+    for i, (version, ev, active) in enumerate(plan):
+        if i == 4:  # someone else replaced the file (a restore, an edit): it is read again
+            real_load(keeper.path).save(keeper.path)
+        monkeypatch.setattr(knowledge, "build_graph", lambda _ev, _policy, ev=ev: build_graph(ev, policy))
+        monkeypatch.setattr(KnowledgeGraph, "load", counting_load)
+        keeper.update(recon, version, "b-" + version, [], active)
+        monkeypatch.setattr(KnowledgeGraph, "load", real_load)
+        merge(real_load(ref), build_graph(ev, policy), version, "b-" + version,
+              when.isoformat(timespec="seconds"), active=active).save(ref)
+        assert keeper.path.read_bytes() == ref.read_bytes(), (version, active)
+    assert len(loads) == 2  # the first update of the run, and the one after the file was replaced

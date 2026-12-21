@@ -87,3 +87,35 @@ def test_unreadable_head_file_fails_verification(tmp_path):
     log, p, _ = _filled(tmp_path)
     (tmp_path / "audit.jsonl.head").write_text("{}")
     assert not AuditLog.verify(p).ok
+
+
+def test_opening_the_log_while_another_writer_appends_never_reads_half_a_line(tmp_path):
+    """A human's decision opens its own AuditLog (the UI, the CLI, another thread) while the gateway is
+    appending. Opening read the newest entry without the lock, so now and then it met a line half written
+    and raised: the decision was lost, and a waiting check sat out its approval timeout."""
+    import threading
+    import time
+
+    path = tmp_path / "audit.jsonl"
+    gateway, stop, errors, opened = AuditLog(path), threading.Event(), [], 0
+
+    def append():
+        i = 0
+        while not stop.is_set():
+            gateway.append("response", body="x" * (2000 + (i * 997) % 9000), n=i)
+            i += 1
+
+    writer = threading.Thread(target=append)
+    writer.start()
+    try:
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end:
+            try:
+                assert AuditLog(path).head[0] >= 0
+                opened += 1
+            except ValueError as exc:  # json.JSONDecodeError
+                errors.append(exc)
+    finally:
+        stop.set()
+        writer.join()
+    assert opened and not errors, f"{len(errors)} of {opened + len(errors)} opens read half a line"

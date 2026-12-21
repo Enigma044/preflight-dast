@@ -49,12 +49,88 @@ class GraphError(ValueError):
     """A node or edge of an unknown kind, or an edge to a node that does not exist."""
 
 
+EdgeKey = tuple[str, str, str]  # (source node, edge kind, destination node)
+
+
+class Edges(dict[EdgeKey, dict[str, Any]]):
+    """The edge map, indexed by source and by destination node, so ``out`` and ``into`` read only the
+    edges of one node instead of every edge in the graph (which made a merge quadratic). Every way of
+    changing the map keeps the indexes in step; ``copy`` gives a plain dict."""
+
+    def __init__(self, items: Any = (), /) -> None:
+        super().__init__()
+        self.by_src: dict[str, set[EdgeKey]] = {}
+        self.by_dst: dict[str, set[EdgeKey]] = {}
+        self.update(items)
+
+    def _add(self, key: EdgeKey) -> None:
+        self.by_src.setdefault(key[0], set()).add(key)
+        self.by_dst.setdefault(key[2], set()).add(key)
+
+    def _drop(self, key: EdgeKey) -> None:
+        for index, node in ((self.by_src, key[0]), (self.by_dst, key[2])):
+            keys = index.get(node)
+            if keys is not None:
+                keys.discard(key)
+                if not keys:
+                    del index[node]
+
+    def __setitem__(self, key: EdgeKey, value: dict[str, Any]) -> None:
+        if key not in self:
+            self._add(key)
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: EdgeKey) -> None:
+        super().__delitem__(key)
+        self._drop(key)
+
+    def setdefault(self, key: EdgeKey, default: Any = None) -> Any:
+        if key not in self:
+            self[key] = default
+        return super().__getitem__(key)
+
+    def pop(self, key: EdgeKey, *default: Any) -> Any:
+        if key in self:
+            self._drop(key)
+        return super().pop(key, *default)
+
+    def popitem(self) -> tuple[EdgeKey, dict[str, Any]]:
+        key, value = super().popitem()
+        self._drop(key)
+        return key, value
+
+    def clear(self) -> None:
+        super().clear()
+        self.by_src.clear()
+        self.by_dst.clear()
+
+    def update(self, items: Any = (), /, **kw: Any) -> None:
+        for key, value in dict(items, **kw).items():
+            self[key] = value
+
+    def __ior__(self, items: Any) -> Edges:
+        self.update(items)
+        return self
+
+    def copy(self) -> dict[EdgeKey, dict[str, Any]]:
+        return dict(self)
+
+    def of(self, node: str, *, into: bool = False) -> set[EdgeKey]:
+        """Keys of the edges leaving ``node`` (or, with ``into``, arriving at it)."""
+        return (self.by_dst if into else self.by_src).get(node, set())
+
+
 @dataclass
 class KnowledgeGraph:
     nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
-    edges: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
+    edges: Edges = field(default_factory=Edges)
     deployments: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "edges" and not isinstance(value, Edges):
+            value = Edges(value)  # any mapping given or assigned is indexed
+        object.__setattr__(self, name, value)
 
     # -- building ----------------------------------------------------------------------------
     def node(self, kind: str, name: str, /, **attrs: Any) -> str:
@@ -81,10 +157,14 @@ class KnowledgeGraph:
         return {k: v for k, v in self.nodes.items() if v["kind"] == kind}
 
     def out(self, src: str, kind: str | None = None) -> list[tuple[str, dict[str, Any]]]:
-        return sorted((d, a) for (s, k, d), a in self.edges.items() if s == src and kind in (None, k))
+        """(destination, attributes) of the edges leaving ``src``, by destination (then edge kind)."""
+        keys = sorted((d, k, s) for s, k, d in self.edges.of(src) if kind in (None, k))
+        return [(d, self.edges[(s, k, d)]) for d, k, s in keys]
 
     def into(self, dst: str, kind: str | None = None) -> list[tuple[str, dict[str, Any]]]:
-        return sorted((s, a) for (s, k, d), a in self.edges.items() if d == dst and kind in (None, k))
+        """(source, attributes) of the edges arriving at ``dst``, by source (then edge kind)."""
+        keys = sorted((s, k, d) for s, k, d in self.edges.of(dst, into=True) if kind in (None, k))
+        return [(s, self.edges[(s, k, d)]) for s, k, d in keys]
 
     def summary(self) -> dict[str, Any]:
         kinds: dict[str, int] = {}
@@ -297,14 +377,15 @@ def _carry_active(prev: KnowledgeGraph, merged: KnowledgeGraph, nid: str) -> Non
         if old.get(attr) is not None and node.get(attr) is None:
             node[attr] = old[attr]
             carried = True
-    for (s, k, d), a in prev.edges.items():
-        if d == nid and k in ACTIVE_EDGES and s in prev.nodes and (s, k, d) not in merged.edges:
+    for s, k, d in sorted(prev.edges.of(nid, into=True)):
+        if k in ACTIVE_EDGES and s in prev.nodes and (s, k, d) not in merged.edges:
+            a = prev.edges[(s, k, d)]
             merged.nodes.setdefault(s, dict(prev.nodes[s]))
             merged.edges[(s, k, d)] = {**a, "observed_in": a.get("observed_in") or old.get("last_seen")}
             carried = True
     if carried:
         node["active_evidence_from"] = old.get("active_evidence_from") or old.get("last_seen")
-        for key in [k for k in merged.edges if k[0] == nid and k[1] == "requires"]:
+        for key in [k for k in merged.edges.of(nid) if k[1] == "requires"]:
             del merged.edges[key]  # point the login requirement at what was carried
         auth = merged.node("auth", {True: "session", False: "none", None: "unknown"}[node.get("needs_auth")])
         merged.edge(nid, "requires", auth, basis=node.get("auth_basis"))

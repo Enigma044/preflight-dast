@@ -87,19 +87,60 @@ def test_perf_aggregates_medians_and_compares_before_after():
              "deploys": [{"version": "v1", "deployed_at": 1.0, "detect_s": d}]}
             for w, c, d in ((60.0, 18.0, 1.0), (70.0, 20.0, 3.0), (65.0, 19.0, 2.0))]
     agg = perf.aggregate(runs)
-    assert agg["wall_s"] == {"median": 65.0, "min": 60.0, "max": 70.0, "n": 3}
+    assert agg["wall_s"] == {"median": 65.0, "p95": 70.0, "min": 60.0, "max": 70.0, "n": 3}
     assert agg["phase.CHECKING"]["median"] == 19.0 and agg["deploy0.detect_s"]["median"] == 2.0
     assert "deploy0.deployed_at" not in agg and "result" not in agg
     table = perf.table(agg)
-    assert table.splitlines()[2] == "| wall_s | 65.0 | 60.0 | 70.0 | 3 |"  # headline metric first
+    assert table.splitlines()[2] == "| wall_s | 65.0 | 70.0 | 60.0 | 70.0 | 3 |"  # headline metric first
     faster = perf.aggregate([{"wall_s": 26.0, "requests_sent": 335}])
     cmp = perf.compare(agg, faster)
     assert "| wall_s | 65.0 | 26.0 | -60% |" in cmp and "| requests_sent | 335.0 | 335.0 | +0% |" in cmp
+    assert "| wall_s | 65.0 | 26.0 | -60% | 70.0 | 26.0 | -63% |" in cmp  # p95 next to the median
+
+
+def test_perf_p95_is_a_measured_value_by_nearest_rank():
+    assert perf.p95([5.0]) == 5.0
+    assert perf.p95([float(x) for x in range(1, 21)]) == 19.0  # 95% of 20 runs: the 19th
+    assert perf.p95([float(x) for x in range(1, 22)]) == 20.0  # rounds up: never better than measured
 
 
 def test_perf_compare_does_not_divide_by_zero():
     zero = {"false_positives_clean_build": {"median": 0.0, "min": 0.0, "max": 0.0, "n": 1}}
     assert "| false_positives_clean_build | 0.0 | 0.0 | n/a |" in perf.compare(zero, zero)
+
+
+def test_perf_compare_against_a_baseline_recorded_before_p95():
+    old = {"wall_s": {"median": 66.5, "min": 66.5, "max": 66.5, "n": 3}}  # no p95 in it
+    new = perf.aggregate([{"wall_s": 30.0}])
+    assert "| wall_s | 66.5 | 30.0 | -55% | n/a | 30.0 | n/a |" in perf.compare(old, new)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="--lock uses POSIX flock")
+def test_run_once_holds_the_lock_file_around_each_run(fake_root, tmp_path):
+    import fcntl
+
+    root, use = fake_root
+    use("ok")
+    lock = tmp_path / "demo.lock"
+    held = []
+    real = perf._run_once
+
+    def probe(i, timeout_s):
+        with lock.open("a") as fh:  # another process trying the lock while the run is going
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            except BlockingIOError:
+                held.append(True)
+        return real(i, timeout_s)
+
+    perf._run_once = probe
+    try:
+        ok, _ = perf.run_once(1, timeout_s=30, lock=lock)
+    finally:
+        perf._run_once = real
+    assert ok and held == [True]
 
 
 FAKE_DEMO = {

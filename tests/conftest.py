@@ -1,8 +1,13 @@
+import contextlib
+import random
 import shutil
 import socket
+import threading
+import time
 from pathlib import Path
 
 import pytest
+import uvicorn
 
 from preflight.safety import ceiling, redaction
 
@@ -10,8 +15,9 @@ SAFETY = Path(__file__).resolve().parent.parent / "preflight" / "safety"
 
 
 def free_port() -> int:
-    """A free port from the block the hard ceiling reserves for throwaway test targets."""
-    for port in ceiling.TEST_PORTS:
+    """A free port from the block the hard ceiling reserves for throwaway test targets. Tried in random
+    order: two suites on one machine would otherwise both pick the lowest free port before either binds."""
+    for port in random.sample(ceiling.TEST_PORTS, len(ceiling.TEST_PORTS)):
         with socket.socket() as s:
             try:
                 s.bind(("127.0.0.1", port))
@@ -19,6 +25,28 @@ def free_port() -> int:
                 continue
             return port
     raise RuntimeError("no free port in the reserved test block")
+
+
+def start_server(app, port: int, timeout: float = 15.0) -> tuple[uvicorn.Server, threading.Thread]:
+    """Serve ``app`` on ``port`` from a thread; return once it accepts requests. Fails at once, saying why,
+    when the server stops before it started (the port was taken meanwhile), and never waits longer than
+    ``timeout`` seconds: a live fixture must fail, never hang."""
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+
+    def run() -> None:
+        with contextlib.suppress(SystemExit):  # uvicorn exits when it cannot bind; reported below
+            server.run()
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + timeout
+    while not server.started:
+        if not thread.is_alive():
+            raise RuntimeError(f"test server on port {port} stopped before it started (port taken?)")
+        if time.monotonic() > deadline:
+            server.should_exit = True
+            raise RuntimeError(f"test server on port {port} did not start within {timeout:.0f} s")
+        time.sleep(0.02)
+    return server, thread
 
 
 @pytest.fixture(autouse=True)

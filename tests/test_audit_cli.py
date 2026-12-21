@@ -6,19 +6,16 @@ import re
 import shlex
 import subprocess
 import sys
-import threading
-import time
 from pathlib import Path
 
 import pytest
-import uvicorn
 from fastapi import FastAPI, Request
 
 from preflight.safety import audit_cli
 from preflight.safety.approval import ApprovalQueue
 from preflight.safety.audit import AuditLog, _digest
 from preflight.safety.gateway import ApprovalRequired, Gateway
-from tests.conftest import SAFETY, free_port
+from tests.conftest import SAFETY, free_port, start_server
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN = "Bearer live-session-token-0001"
@@ -40,10 +37,7 @@ def live(tmp_path):
         seen.append((request.method, "/" + path, request.headers.get("authorization"), await request.body()))
         return {"ok": True, "path": "/" + path, "echo": request.headers.get("x-session")}  # a careless target
 
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    threading.Thread(target=server.run, daemon=True).start()
-    while not server.started:
-        time.sleep(0.02)
+    server, _ = start_server(app, port)
     yield f"http://127.0.0.1:{port}", pol, tmp_path / "out", seen
     server.should_exit = True
 

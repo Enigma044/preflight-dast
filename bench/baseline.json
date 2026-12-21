@@ -1,182 +1,421 @@
 {
  "schema": 1,
- "commit": "819e8fa",
- "date": "2026-12-19 18:06",
+ "commit": "5ca851e",
+ "date": "2026-12-21 22:09",
  "runs": 3,
  "passed": 3,
  "metrics": {
   "approvals_used": {
-   "median": 57.0,
-   "min": 57.0,
-   "max": 57.0,
+   "median": 0.0,
+   "p95": 0.0,
+   "min": 0.0,
+   "max": 0.0,
    "n": 3
   },
   "audit_entries": {
-   "median": 790.0,
-   "min": 790.0,
-   "max": 790.0,
+   "median": 3488.0,
+   "p95": 3500.0,
+   "min": 3481.0,
+   "max": 3500.0,
+   "n": 3
+  },
+  "deploy0.changed_endpoint_finding_s": {
+   "median": 4.36,
+   "p95": 4.46,
+   "min": 4.27,
+   "max": 4.46,
    "n": 3
   },
   "deploy0.checks_done_s": {
-   "median": 20.3,
-   "min": 20.3,
-   "max": 20.34,
+   "median": 74.15,
+   "p95": 74.19,
+   "min": 73.99,
+   "max": 74.19,
    "n": 3
   },
   "deploy0.cycle_done_s": {
-   "median": 41.3,
-   "min": 41.29,
-   "max": 41.3,
+   "median": 99.18,
+   "p95": 99.26,
+   "min": 99.04,
+   "max": 99.26,
    "n": 3
   },
   "deploy0.detect_s": {
-   "median": 0.05,
-   "min": 0.04,
-   "max": 0.05,
+   "median": 0.14,
+   "p95": 0.19,
+   "min": 0.11,
+   "max": 0.19,
+   "n": 3
+  },
+  "deploy0.event_to_checks_selected_s": {
+   "median": 2.67,
+   "p95": 2.72,
+   "min": 2.63,
+   "max": 2.72,
+   "n": 3
+  },
+  "deploy0.event_to_finding_s": {
+   "median": 4.21,
+   "p95": 4.27,
+   "min": 4.16,
+   "max": 4.27,
+   "n": 3
+  },
+  "deploy0.event_to_first_check_s": {
+   "median": 2.67,
+   "p95": 2.72,
+   "min": 2.63,
+   "max": 2.72,
+   "n": 3
+  },
+  "deploy0.event_to_inventory_s": {
+   "median": 0.41,
+   "p95": 0.47,
+   "min": 0.4,
+   "max": 0.47,
    "n": 3
   },
   "deploy0.first_finding_s": {
-   "median": 4.7,
-   "min": 4.69,
-   "max": 4.7,
+   "median": 4.36,
+   "p95": 4.46,
+   "min": 4.27,
+   "max": 4.46,
+   "n": 3
+  },
+  "deploy0.queue_delay_s": {
+   "median": 0.0,
+   "p95": 0.0,
+   "min": 0.0,
+   "max": 0.0,
    "n": 3
   },
   "deploy1.checks_done_s": {
-   "median": 22.02,
-   "min": 22.01,
-   "max": 22.03,
+   "median": 45.14,
+   "p95": 45.16,
+   "min": 45.05,
+   "max": 45.16,
    "n": 3
   },
   "deploy1.cycle_done_s": {
-   "median": 22.02,
-   "min": 22.01,
-   "max": 22.03,
+   "median": 45.22,
+   "p95": 45.25,
+   "min": 45.11,
+   "max": 45.25,
    "n": 3
   },
   "deploy1.detect_s": {
-   "median": 0.44,
-   "min": 0.44,
-   "max": 0.48,
+   "median": 0.47,
+   "p95": 0.5,
+   "min": 0.41,
+   "max": 0.5,
+   "n": 3
+  },
+  "deploy1.event_to_checks_selected_s": {
+   "median": 0.49,
+   "p95": 0.68,
+   "min": 0.45,
+   "max": 0.68,
+   "n": 3
+  },
+  "deploy1.event_to_first_check_s": {
+   "median": 29.46,
+   "p95": 29.58,
+   "min": 29.35,
+   "max": 29.58,
+   "n": 3
+  },
+  "deploy1.event_to_inventory_s": {
+   "median": 0.45,
+   "p95": 0.64,
+   "min": 0.42,
+   "max": 0.64,
+   "n": 3
+  },
+  "deploy1.queue_delay_s": {
+   "median": 0.0,
+   "p95": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "n": 3
+  },
+  "deploy2.changed_endpoint_finding_s": {
+   "median": 6.08,
+   "p95": 6.18,
+   "min": 5.64,
+   "max": 6.18,
+   "n": 3
+  },
+  "deploy2.checks_done_s": {
+   "median": 51.81,
+   "p95": 51.91,
+   "min": 51.35,
+   "max": 51.91,
+   "n": 3
+  },
+  "deploy2.cycle_done_s": {
+   "median": 51.91,
+   "p95": 52.05,
+   "min": 51.41,
+   "max": 52.05,
+   "n": 3
+  },
+  "deploy2.detect_s": {
+   "median": 1.76,
+   "p95": 1.85,
+   "min": 0.87,
+   "max": 1.85,
+   "n": 3
+  },
+  "deploy2.event_to_checks_selected_s": {
+   "median": 2.98,
+   "p95": 3.41,
+   "min": 2.96,
+   "max": 3.41,
+   "n": 3
+  },
+  "deploy2.event_to_finding_s": {
+   "median": 4.33,
+   "p95": 4.76,
+   "min": 4.32,
+   "max": 4.76,
+   "n": 3
+  },
+  "deploy2.event_to_first_check_s": {
+   "median": 2.98,
+   "p95": 3.42,
+   "min": 2.97,
+   "max": 3.42,
+   "n": 3
+  },
+  "deploy2.event_to_inventory_s": {
+   "median": 0.72,
+   "p95": 1.14,
+   "min": 0.7,
+   "max": 1.14,
+   "n": 3
+  },
+  "deploy2.first_finding_s": {
+   "median": 6.08,
+   "p95": 6.18,
+   "min": 5.64,
+   "max": 6.18,
+   "n": 3
+  },
+  "deploy2.queue_delay_s": {
+   "median": 0.0,
+   "p95": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "n": 3
+  },
+  "deploy3.checks_done_s": {
+   "median": 52.31,
+   "p95": 52.64,
+   "min": 50.0,
+   "max": 52.64,
+   "n": 3
+  },
+  "deploy3.cycle_done_s": {
+   "median": 52.38,
+   "p95": 52.71,
+   "min": 50.13,
+   "max": 52.71,
+   "n": 3
+  },
+  "deploy3.detect_s": {
+   "median": 1.82,
+   "p95": 1.82,
+   "min": 0.97,
+   "max": 1.82,
+   "n": 3
+  },
+  "deploy3.event_to_checks_selected_s": {
+   "median": 0.74,
+   "p95": 1.18,
+   "min": 0.5,
+   "max": 1.18,
+   "n": 3
+  },
+  "deploy3.event_to_finding_s": {
+   "median": 6.62,
+   "p95": 6.96,
+   "min": 5.16,
+   "max": 6.96,
+   "n": 3
+  },
+  "deploy3.event_to_first_check_s": {
+   "median": 3.69,
+   "p95": 4.02,
+   "min": 2.2,
+   "max": 4.02,
+   "n": 3
+  },
+  "deploy3.event_to_inventory_s": {
+   "median": 0.7,
+   "p95": 1.11,
+   "min": 0.46,
+   "max": 1.11,
+   "n": 3
+  },
+  "deploy3.first_finding_s": {
+   "median": 8.45,
+   "p95": 8.77,
+   "min": 6.13,
+   "max": 8.77,
+   "n": 3
+  },
+  "deploy3.queue_delay_s": {
+   "median": 0.0,
+   "p95": 0.0,
+   "min": 0.0,
+   "max": 0.0,
    "n": 3
   },
   "deploy_to_first_finding_s": {
-   "median": 4.7,
-   "min": 4.69,
-   "max": 4.7,
+   "median": 4.36,
+   "p95": 4.46,
+   "min": 4.27,
+   "max": 4.46,
    "n": 3
   },
   "detect_to_first_finding_s": {
-   "median": 4.6,
-   "min": 4.6,
-   "max": 4.7,
+   "median": 4.2,
+   "p95": 4.3,
+   "min": 4.2,
+   "max": 4.3,
    "n": 3
   },
   "false_positives_clean_build": {
    "median": 0.0,
+   "p95": 0.0,
    "min": 0.0,
    "max": 0.0,
    "n": 3
   },
   "findings": {
-   "median": 5.0,
-   "min": 5.0,
-   "max": 5.0,
+   "median": 39.0,
+   "p95": 39.0,
+   "min": 39.0,
+   "max": 39.0,
    "n": 3
   },
   "max_rss_mb": {
-   "median": 73.9,
-   "min": 73.4,
-   "max": 74.0,
+   "median": 92.0,
+   "p95": 92.6,
+   "min": 92.0,
+   "max": 92.6,
    "n": 3
   },
   "out_of_scope_sent": {
    "median": 0.0,
+   "p95": 0.0,
    "min": 0.0,
    "max": 0.0,
    "n": 3
   },
   "phase.AWAITING_CONFIRM": {
-   "median": 2.21,
-   "min": 2.21,
-   "max": 2.21,
+   "median": 4.44,
+   "p95": 4.45,
+   "min": 4.44,
+   "max": 4.45,
    "n": 3
   },
   "phase.CHECKING": {
-   "median": 17.77,
-   "min": 17.74,
-   "max": 17.77,
+   "median": 72.27,
+   "p95": 72.62,
+   "min": 72.21,
+   "max": 72.62,
    "n": 3
   },
   "phase.DETECTING": {
-   "median": 0.02,
-   "min": 0.02,
-   "max": 0.03,
+   "median": 0.09,
+   "p95": 0.12,
+   "min": 0.07,
+   "max": 0.12,
    "n": 3
   },
   "phase.MAPPING": {
-   "median": 21.41,
-   "min": 21.39,
-   "max": 21.45,
+   "median": 28.12,
+   "p95": 28.56,
+   "min": 27.18,
+   "max": 28.56,
    "n": 3
   },
   "phase.MONITORING": {
-   "median": 3.64,
-   "min": 3.64,
-   "max": 3.65,
+   "median": 6.9,
+   "p95": 7.64,
+   "min": 6.75,
+   "max": 7.64,
+   "n": 3
+  },
+  "phase.PAUSED_SAFETY": {
+   "median": 1.22,
+   "p95": 1.23,
+   "min": 1.02,
+   "max": 1.23,
    "n": 3
   },
   "phase.PLANNING": {
-   "median": 0.0,
-   "min": 0.0,
-   "max": 0.0,
+   "median": 0.09,
+   "p95": 0.13,
+   "min": 0.08,
+   "max": 0.13,
    "n": 3
   },
   "phase.PROPOSING": {
-   "median": 0.0,
-   "min": 0.0,
-   "max": 0.0,
+   "median": 0.11,
+   "p95": 0.15,
+   "min": 0.08,
+   "max": 0.15,
    "n": 3
   },
   "phase.REPORTING": {
-   "median": 0.08,
-   "min": 0.08,
-   "max": 0.14,
+   "median": 45.4,
+   "p95": 45.52,
+   "min": 45.01,
+   "max": 45.52,
    "n": 3
   },
   "phase.RETESTING": {
-   "median": 21.32,
-   "min": 21.26,
-   "max": 21.32,
+   "median": 93.09,
+   "p95": 93.49,
+   "min": 92.65,
+   "max": 93.49,
    "n": 3
   },
   "refused": {
+   "median": 3.0,
+   "p95": 3.0,
+   "min": 3.0,
+   "max": 3.0,
+   "n": 3
+  },
+  "requests_held": {
    "median": 0.0,
+   "p95": 0.0,
    "min": 0.0,
    "max": 0.0,
    "n": 3
   },
-  "requests_held": {
-   "median": 57.0,
-   "min": 57.0,
-   "max": 57.0,
-   "n": 3
-  },
   "requests_sent": {
-   "median": 335.0,
-   "min": 335.0,
-   "max": 335.0,
+   "median": 1496.0,
+   "p95": 1502.0,
+   "min": 1495.0,
+   "max": 1502.0,
    "n": 3
   },
   "resolved": {
-   "median": 5.0,
-   "min": 5.0,
-   "max": 5.0,
+   "median": 37.0,
+   "p95": 37.0,
+   "min": 37.0,
+   "max": 37.0,
    "n": 3
   },
   "wall_s": {
-   "median": 66.5,
-   "min": 66.5,
-   "max": 66.5,
+   "median": 251.5,
+   "p95": 252.6,
+   "min": 251.1,
+   "max": 252.6,
    "n": 3
   }
  }

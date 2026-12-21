@@ -8,7 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
+import yaml
 
 from preflight.discovery.invariant_schema import CheckPlan
 from preflight.discovery.invariants import propose_invariants
@@ -26,6 +26,7 @@ from preflight.safety.gateway import Gateway
 from target import gen_data
 from target.app import RACE_WINDOW_S, app
 from target.store import DEPLOY_TOKEN, PASSWORD
+from tests.conftest import SAFETY
 
 REC = Path(__file__).resolve().parent.parent / "demo" / "recordings"
 
@@ -62,7 +63,7 @@ SWITCH = {inv: spec[4] for inv, spec in RULE_PLANS.items()} | {"INV-06": "S11"}
 @pytest.fixture(scope="module")
 def live(tmp_path_factory):
     d = tmp_path_factory.mktemp("live")
-    from tests.conftest import SAFETY, free_port
+    from tests.conftest import SAFETY, free_port, start_server
 
     port = free_port()
     for name in ("scope.yaml", "limits.yaml", "reserved_actions.yaml"):
@@ -71,11 +72,7 @@ def live(tmp_path_factory):
                                                             "requests_per_second: 500")
         text = text.replace("burst: 10", "burst: 500")
         (d / name).write_text(text)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    t = threading.Thread(target=server.run, daemon=True)
-    t.start()
-    while not server.started:
-        time.sleep(0.05)
+    server, t = start_server(app, port)
     (d / "j.har").write_text(json.dumps(gen_data.journeys()))
     yield d, f"http://127.0.0.1:{port}"
     server.should_exit = True
@@ -349,19 +346,43 @@ def test_the_race_check_needs_plan_approvals(harness):
     assert v.status == "inconclusive" and "plan approvals are off" in v.reason
 
 
+def _shipped_rate_limit() -> dict:
+    return yaml.safe_load((SAFETY / "limits.yaml").read_text())["rate_limit"]
+
+
+def _race_gateway(d, tmp_path, rps: float) -> Gateway:
+    """A gateway held at exactly ``rps`` requests a second (burst 10): the adaptive rate is pinned, so it
+    neither climbs nor halves during the test."""
+    limits = tmp_path / "limits.yaml"
+    text = (d / "limits.yaml").read_text().replace("burst: 500", "burst: 10")
+    text = re.sub(r"(?m)^  requests_per_second: .*$", f"  requests_per_second: {rps}", text)
+    text = re.sub(r"(?m)^  max_requests_per_second: .*$", f"  max_requests_per_second: {rps}", text)
+    limits.write_text(text)
+    gw = Gateway(out_dir=tmp_path / "out", scope_path=d / "scope.yaml", limits_path=limits,
+                 reserved_path=d / "reserved_actions.yaml")
+    assert gw.limits.rps == gw.limits.max_rps == gw.rate() == rps
+    return gw
+
+
 def test_the_race_is_found_at_the_real_rate_limit(live, api_map_dict, tmp_path):
-    """The demo's gateway sends 6 requests a second (burst 10). The setup spends the burst, so without
+    """The demo's gateway starts at 6 requests a second (burst 10). The setup spends the burst, so without
     waiting for the limiter the two copies left 0.17 s apart, wider than the race window, and the race was
     missed. Both copies must still leave together, inside the race window, and both still count against
-    the limit."""
+    the limit. The rate is pinned at the shipped start rate (adaptation off): at a rate above 1/window the
+    copies would land inside the window even without that wait, and this test could not catch its loss
+    (``test_the_race_window_is_shorter_than_the_gap_the_rate_limit_leaves`` checks the gap)."""
+    _race_found(live, api_map_dict, tmp_path, _shipped_rate_limit()["requests_per_second"])
+
+
+def test_the_race_is_also_found_at_the_highest_adaptive_rate(live, api_map_dict, tmp_path):
+    """The adaptive rate may climb to max_requests_per_second while the target is healthy. The race check
+    must still release both copies together there."""
+    _race_found(live, api_map_dict, tmp_path, _shipped_rate_limit()["max_requests_per_second"])
+
+
+def _race_found(live, api_map_dict, tmp_path, rps: float) -> None:
     d, base = live
-    slow = tmp_path / "limits.yaml"
-    text = (d / "limits.yaml").read_text()
-    text = text.replace("requests_per_second: 500", "requests_per_second: 6")
-    slow.write_text(text.replace("burst: 500", "burst: 10"))
-    gw = Gateway(out_dir=tmp_path / "out", scope_path=d / "scope.yaml", limits_path=slow,
-                 reserved_path=d / "reserved_actions.yaml")
-    assert gw.limits.rps == 6
+    gw = _race_gateway(d, tmp_path, rps)
     stop = threading.Event()
 
     def person():

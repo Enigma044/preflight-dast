@@ -3,12 +3,9 @@ introspection, and the graph built from them. Nothing here may change the target
 
 import json
 import re
-import threading
-import time
 
 import httpx
 import pytest
-import uvicorn
 
 from preflight.execution.client import ApiClient
 from preflight.execution.oracle import Account
@@ -20,7 +17,7 @@ from preflight.recon.introspect import introspect
 from preflight.safety.gateway import Gateway
 from target.app import app
 from target.store import DEPLOY_TOKEN, PASSWORD, world
-from tests.conftest import SAFETY, free_port
+from tests.conftest import SAFETY, free_port, start_server
 
 ACCOUNTS = [Account(f"{t}_{r}", t, r, f"{e}@{t}.test", PASSWORD) for t in ("acme", "beta")
             for r, e in (("admin", "admin"), ("agent", "agent"), ("sub_agent", "sub"))]
@@ -35,11 +32,7 @@ def server(tmp_path_factory):
         text = text.replace("requests_per_second: 6", "requests_per_second: 500")
         text = text.replace("burst: 10", "burst: 500")
         (d / name).write_text(text)
-    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    th = threading.Thread(target=srv.run, daemon=True)
-    th.start()
-    while not srv.started:
-        time.sleep(0.05)
+    srv, th = start_server(app, port)
     yield d, f"http://127.0.0.1:{port}"
     httpx.post(f"http://127.0.0.1:{port}/_deploy", headers={"x-deploy-token": DEPLOY_TOKEN},
                json={"version": "v1.0.0", "mode": "vulnerable", "reset": True})

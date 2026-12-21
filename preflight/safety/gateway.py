@@ -11,7 +11,7 @@ Every request an agent wants to make goes through ``Gateway.send``. In order, it
 6. holds reserved actions (pay / cancel / refund / role change / supplier callbacks) until a
    human has approved that exact request, or a plan approval a human granted covers it (same plan, an
    approved rule + method + path template, an approved persona, budget left, not expired);
-7. waits for a free slot, a rate-limit token and any health backoff, watching the kill switch;
+7. waits for a rate-limit token and any health backoff, then for a free slot, watching the kill switch;
 8. re-checks the kill switch and policy files, pins the host to a checked IP address and spends the approval
    (or one unit of the plan approval's budget);
 9. checks the kill switch a last time and sends (no redirects, no proxies, no shared cookies, capped size
@@ -36,6 +36,7 @@ import socket
 import threading
 import time
 import unicodedata
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -93,7 +94,11 @@ DECISION_FILES = {
     "inventory": _PKG / "inventory" / "inventory.yaml",
 }
 USER_AGENT = "Preflight-DAST/0.1 (authorized test of synthetic target)"
-REPLAY_CACHE = 256  # responses kept for idempotent replay; used keys are remembered for the whole run
+REPLAY_CACHE = 256  # responses kept for idempotent replay
+# Used idempotency keys remembered. The oldest is forgotten beyond this, so memory and the time per send stay
+# flat on long runs. ApiClient makes a fresh random key per call and reuses it only for that call's
+# approval rounds (minutes), so a key this many requests old is never legitimately sent again.
+KEYS_MAX = 100_000
 
 _BAD_URL_CHARS = re.compile(r"[\s\x00-\x1f\x7f\\]")
 _BAD_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
@@ -367,7 +372,14 @@ class Gateway:
         self._clock, self._sleep, self._resolver = clock, sleep, resolver
         self.killswitch = KillSwitch(out / "KILL")
         torn = AuditLog.set_aside_torn_tail(out / "audit.jsonl")  # a crash mid-write, nothing else
-        chain = AuditLog.verify(out / "audit.jsonl")
+        # Read the log once: the pass that verifies the chain also collects the approvals and plan approvals
+        # on it, and the reader then follows only what is appended later. Reading it from the chain means
+        # putting back an old approvals.json or plan_approvals.json does not revive a used approval or
+        # refill a budget, and a plan approval counts only with its grant on it.
+        self._chain, self._chain_lock = ChainReader(out / "audit.jsonl"), threading.Lock()
+        self._spent: set[str] = set()
+        self._plans: dict[str, dict[str, Any]] = {}  # plan approval id -> what the chain says about it
+        chain = AuditLog.verify(out / "audit.jsonl", reader=self._chain, on_entry=self._absorb)
         if not chain.ok:
             self.killswitch.engage(f"audit log tampered: {chain.error}", by="gateway", record=False)
             raise PolicyError(f"audit log failed verification ({chain.error}). Keep {out} as evidence and "
@@ -384,14 +396,10 @@ class Gateway:
             raise
         self.approvals = ApprovalQueue(out / "approvals.json", self.reserved.ttl_s, wall_clock, self.audit)
         self.plan_approvals = PlanApprovals(out / "plan_approvals.json", wall_clock, self.audit)
-        # Read from the audit chain, so putting back an old approvals.json or plan_approvals.json does not
-        # revive a used approval or refill a budget, and a plan approval counts only with its grant on it.
-        self._chain, self._chain_lock = ChainReader(self.audit.path), threading.Lock()
-        self._spent: set[str] = set()
-        self._plans: dict[str, dict[str, Any]] = {}  # plan approval id -> what the chain says about it
         self._sync_chain()
         self._channels = {"target": Channel(self.limits, clock), "llm": Channel(llm_limits, clock)}
-        self._keys: dict[str, _Attempt] = {}
+        self._keys: OrderedDict[str, _Attempt] = OrderedDict()  # oldest first
+        self._answered: deque[_Attempt] = deque()  # attempts whose response is kept, oldest first
         self._keys_lock = threading.Lock()
         self._together = threading.local()  # this thread's release gate (see released_together)
         self._ids = itertools.count(1)
@@ -403,6 +411,7 @@ class Gateway:
             cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
         )
         self.audit.append("gateway_start", policy_sha256=self._integrity.hashes,
+                          rate={"start_rps": self.limits.rps, "max_rps": self.limits.max_rps},
                           scope={"hosts": sorted(self.scope.hosts),
                                  "ports": sorted(self.scope.ports),
                                  "llm_hosts": sorted(self.scope.llm.hosts)})
@@ -427,6 +436,10 @@ class Gateway:
             raise PolicyError("reserved_actions.yaml: approval_ttl_seconds must be above 0 and at most "
                               f"{ceiling.LIMITS_MAX['approval_ttl_s']}")
         return Limits.from_raw(raw["llm"], "limits.yaml: llm") if raw.get("llm") else self.limits
+
+    def rate(self, channel: str = "target") -> float:
+        """Requests a second the channel allows right now (the adaptive rate; see ``limits.AdaptiveRate``)."""
+        return self._channels[channel].rate.current
 
     def close(self) -> None:
         self._client.close()
@@ -494,8 +507,8 @@ class Gateway:
         rule, via, card = (self._guard_approval(dest, fp, body, approval_id, plan_approval_id, ctx)
                            if channel == "target" else (None, "", {}))
 
+        self._pace(ch, ctx)  # wait for a token first: a request waiting for one holds no slot
         with self._slot(ch, ctx):
-            self._pace(ch, ctx)
             self._guard_kill(ctx)
             self._guard_integrity(ctx)  # the wait may have been long
             address = self._resolve(dest, ctx)
@@ -721,23 +734,27 @@ class Gateway:
         """Read what other writers (the control room, the CLI) appended since the last look."""
         with self._chain_lock:
             for e in self._chain.follow():
-                d, event = e["data"], e["event"]
-                pid = d.get("approval_id")
-                if event == "approval_used":
-                    self._spent.add(pid)
-                elif event == "plan_approval_requested":
-                    self._plans.setdefault(pid, {"sha": d.get("binding_sha256"), "plan": d.get("plan"),
-                                                 "budget": d.get("budget"), "granted_at": None, "by": None,
-                                                 "used": 0, "closed": False})
-                elif (facts := self._plans.get(pid)) is None:
-                    continue
-                elif (event == "human_decision" and d.get("action") == "approve_plan"
-                      and d.get("binding_sha256") == facts["sha"] and facts["granted_at"] is None):
-                    facts.update(granted_at=e["ts"], by=d.get("by"))
-                elif event == "plan_approval_used":
-                    facts["used"] += 1
-                elif event == "plan_approval_closed":
-                    facts["closed"] = True
+                self._absorb(e)
+
+    def _absorb(self, e: dict[str, Any]) -> None:
+        """Note what one audit entry says about approvals and plan approvals."""
+        d, event = e["data"], e["event"]
+        pid = d.get("approval_id")
+        if event == "approval_used":
+            self._spent.add(pid)
+        elif event == "plan_approval_requested":
+            self._plans.setdefault(pid, {"sha": d.get("binding_sha256"), "plan": d.get("plan"),
+                                         "budget": d.get("budget"), "granted_at": None, "by": None,
+                                         "used": 0, "closed": False})
+        elif (facts := self._plans.get(pid)) is None:
+            return
+        elif (event == "human_decision" and d.get("action") == "approve_plan"
+              and d.get("binding_sha256") == facts["sha"] and facts["granted_at"] is None):
+            facts.update(granted_at=e["ts"], by=d.get("by"))
+        elif event == "plan_approval_used":
+            facts["used"] += 1
+        elif event == "plan_approval_closed":
+            facts["closed"] = True
 
     def _plan_facts(self, approval_id: str) -> dict[str, Any] | None:
         self._sync_chain()
@@ -808,6 +825,8 @@ class Gateway:
             return
         with self._keys_lock:
             taken = self._keys.setdefault(key, attempt) is not attempt
+            while len(self._keys) > KEYS_MAX:
+                self._keys.popitem(last=False)[1].response = None
         if taken:
             exc = DuplicateRequest("a request with this idempotency key is already being sent")
             self._refuse(ctx, exc)
@@ -818,10 +837,11 @@ class Gateway:
             with self._keys_lock:
                 if attempt.response is None and not (attempt.maybe_delivered
                                                      and ctx["method"] in STATE_CHANGING):
-                    del self._keys[key]
-                answered = [a for a in self._keys.values() if a.response is not None]
-                for old in answered[:-REPLAY_CACHE]:
-                    old.response = None  # the key itself stays used
+                    self._keys.pop(key, None)
+                elif attempt.response is not None:
+                    self._answered.append(attempt)
+                    while len(self._answered) > REPLAY_CACHE:
+                        self._answered.popleft().response = None  # the key itself stays used
 
     # -- waiting --------------------------------------------------------------------------
     @contextlib.contextmanager
@@ -943,5 +963,8 @@ class Gateway:
             resp.close()
 
     def _note_health(self, ch: Channel, elapsed_ms: float, error: bool, ctx: dict) -> None:
-        if tripped := ch.health.record(elapsed_ms, error):
+        verdict, tripped = ch.health.judge(elapsed_ms, error)
+        if tripped:
             self.audit.append("backoff", **tripped, id=ctx["id"], channel=ctx["channel"])
+        if change := ch.rate.update(verdict):
+            self.audit.append("rate_change", **change, id=ctx["id"], channel=ctx["channel"])
