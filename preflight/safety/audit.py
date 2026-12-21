@@ -148,8 +148,9 @@ class AuditLog:
         self._lock = threading.Lock()
         self._head_path = self._head_file(self.path)
         self._lock_path = self.path.with_name(self.path.name + ".lock")
-        self._size = self._file_size()
-        self._seq, self._prev = self._resume()
+        with locked(self._lock_path):  # a writer elsewhere may be halfway through a line
+            self._size = self._file_size()
+            self._seq, self._prev = self._resume()
 
     @staticmethod
     def _head_file(path: Path) -> Path:
