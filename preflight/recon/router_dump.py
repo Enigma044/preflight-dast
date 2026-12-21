@@ -15,7 +15,7 @@ from pathlib import Path
 
 from preflight.safety.files import read_file
 
-from .api_map import singular
+from .api_map import name_params
 
 MAX_ROUTES = 2000
 MAX_BYTES = 2_000_000
@@ -40,14 +40,10 @@ class DeclaredRoute:
 
 
 def normalize_route(path: str) -> str:
-    """``/bookings/{bid}/pay`` -> ``/bookings/{booking_id}/pay``, the same names ``templatize`` gives."""
-    out: list[str] = []
-    for seg in path.split("/"):
-        if seg.startswith("{") and seg.endswith("}"):
-            out.append("{" + (singular(out[-1]) if out and "{" not in out[-1] else "id") + "_id}")
-        else:
-            out.append(seg)
-    return "/".join(out)
+    """``/bookings/{bid}/pay`` or Express-style ``/bookings/:bid/pay`` -> ``/bookings/{booking_id}/pay``,
+    the same names ``templatize`` gives."""
+    return name_params(path.split("/"), lambda s: (s.startswith("{") and s.endswith("}"))
+                       or (s.startswith(":") and len(s) > 1))
 
 
 def load_router_dump(path: Path | str) -> tuple[str, list[DeclaredRoute]]:
