@@ -226,7 +226,8 @@ class LlmPolicy:
 
 
 _SCOPE_KEYS = frozenset({"allowed_hosts", "allowed_ports", "allowed_schemes", "allowed_methods",
-                         "allowed_path_prefixes", "llm_hosts", "llm_ports"})
+                         "allowed_path_prefixes", "read_only_paths", "llm_hosts", "llm_ports"})
+READ_ONLY_METHODS = frozenset({"GET", "HEAD"})
 
 
 @dataclass(frozen=True)
@@ -239,6 +240,9 @@ class Scope:
     methods: frozenset[str]
     path_prefixes: tuple[str, ...] = ("/",)
     llm: LlmPolicy = LlmPolicy()
+    # Test-harness paths ("/_..."), such as the synthetic mailbox, that may be read and never written.
+    # Any other harness path is refused.
+    read_only_paths: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         _only_narrows("allowed_hosts", self.hosts, ceiling.TARGET.hosts)
@@ -247,6 +251,8 @@ class Scope:
         _only_narrows("allowed_methods", self.methods, ceiling.TARGET.methods)
         if not all(p.startswith("/") for p in self.path_prefixes):
             raise PolicyError("scope.yaml: allowed_path_prefixes must start with '/'")
+        if not all(p.startswith("/_") for p in self.read_only_paths):
+            raise PolicyError("scope.yaml: read_only_paths are test-harness paths and must start with '/_'")
 
     @classmethod
     def from_file(cls, path: Path | str) -> Scope:
@@ -273,6 +279,7 @@ class Scope:
                 tuple(str(p) for p in raw.get("allowed_path_prefixes", ["/"])),
                 LlmPolicy(frozenset(str(h).lower() for h in raw.get("llm_hosts", [])),
                           frozenset(int(p) for p in raw.get("llm_ports", [443]))),
+                read_only_paths=frozenset(str(p) for p in raw.get("read_only_paths", [])),
             )
         except (TypeError, ValueError) as exc:
             raise PolicyError(f"scope.yaml is invalid: {exc}") from exc
@@ -286,6 +293,11 @@ class Scope:
         bases = [p.rstrip("/") for p in self.path_prefixes]
         if not any(dest.path == b or dest.path.startswith(b + "/") for b in bases):
             raise ScopeViolation(f"path {dest.path} is outside the approved scope")
+        if dest.path.startswith("/_"):
+            if dest.path not in self.read_only_paths:
+                raise ScopeViolation(f"path {dest.path} is a test-harness path that scope.yaml does not list")
+            if dest.method not in READ_ONLY_METHODS:
+                raise ScopeViolation(f"path {dest.path} is read-only in scope.yaml: {dest.method} refused")
         return dest
 
 

@@ -46,7 +46,29 @@ from .checks import (
     inv24_balance_floor,
     inv25_concurrent_refund,
 )
+from .identity_checks import (
+    inv09_recovery_binding,
+    inv10_identity_change_proof,
+    inv11_session_revocation,
+    inv26_login_hardening,
+    inv27_session_rotation,
+    inv28_reset_token_strength,
+    inv29_reset_token_expiry,
+    inv30_account_takeover,
+)
 from .oracle import CheckContext, CheckResult
+from .surface_checks import (
+    inv12_sql_injection,
+    inv13_ssrf,
+    inv14_unsigned_webhook,
+    inv15_file_access,
+    inv16_error_leak,
+    inv31_rate_limit,
+    inv32_anonymous_access,
+    inv33_open_redirect,
+    inv34_unsigned_token,
+    inv35_template_injection,
+)
 
 CheckFn = Callable[[CheckContext, CheckPlan, bool], CheckResult]
 
@@ -197,6 +219,126 @@ _SPECS = [
         {"CHK-25.v1": "the same refund sent twice at the same moment (exactly 2 copies)"},
         "both copies are paid", ("sequential control", "both paid responses", "money delta"), "money", (),
         inv25_concurrent_refund, replays=(2, 1), target_sends=(4, 2)),
+    # -- identity and session (identity_checks.py): disposable personas, everything given back --------------
+    CheckSpec(
+        "CHK-09", "recovery_binding", "auth_session", ("INV-09",), frozenset({"POST"}),
+        ("identity personas with mailbox keys", "reset request and confirm endpoints in the map"),
+        "a reset with the account's own token works",
+        {"CHK-09.v1": "reused_token: the same reset token sent again with a new password",
+         "CHK-09.v2": "swapped_account: the attacker's own token sent with the victim's e-mail added"},
+        "the new password signs in to the account the token was not for, or a second time",
+        ("normal reset", "violating confirm", "sign-in with the password it set"), "state_change", (),
+        inv09_recovery_binding),
+    CheckSpec(
+        "CHK-10", "identity_change_proof", "auth_session", ("INV-10",), frozenset({"PATCH"}),
+        ("an identity persona with a spare address and its mailbox key",),
+        "an e-mail change with the current password is accepted",
+        {"CHK-10.v1": "no_fresh_proof: the change without the current password, right after a plain login",
+         "CHK-10.v2": "unconfirmed_change: read the account e-mail before the new address confirmed"},
+        "the change is accepted without proof, or applied before the new address confirmed it",
+        ("change request", "account read"), "state_change", (), inv10_identity_change_proof),
+    CheckSpec(
+        "CHK-11", "session_revocation", "auth_session", ("INV-11",), frozenset({"POST"}),
+        ("an identity persona", "a logout, password-change or password-reset endpoint"),
+        "the session works before it is ended",
+        {"CHK-11.v1": "after_logout / after_password_change / after_reset (by endpoint): send the old token"},
+        "the old session token still works", ("the ending request", "the old token accepted"),
+        "state_change", (), inv11_session_revocation),
+    CheckSpec(
+        "CHK-26", "login_hardening", "auth_session", ("INV-26",), frozenset({"POST"}),
+        ("identity personas, one from the lockout share",),
+        "the right password signs in",
+        {"CHK-26.v1": "enumeration: one wrong password for an unknown and for a real address",
+         "CHK-26.v2": "no_lockout: 5 wrong passwords then the right one (at most 6 attempts)"},
+        "the two answers differ, or the right password still signs in after the failures",
+        ("both login answers", "the sign-in after the failures"), "read", (), inv26_login_hardening),
+    CheckSpec(
+        "CHK-27", "session_rotation", "auth_session", ("INV-27",), frozenset({"POST"}),
+        ("an identity persona",), "step-up with the password works",
+        {"CHK-27.v1": "not_rotated: compare the session id before and after step-up"},
+        "step-up keeps the same session id", ("step-up response",), "state_change", (),
+        inv27_session_rotation),
+    CheckSpec(
+        "CHK-28", "reset_token_strength", "auth_session", ("INV-28",), frozenset({"POST"}),
+        ("an identity persona with a mailbox key",), "two reset requests each send a token",
+        {"CHK-28.v1": "sequential: compare two consecutive tokens of our own persona (never guessed)"},
+        "the second token is the first plus a small number", ("second reset request",), "state_change", (),
+        inv28_reset_token_strength),
+    CheckSpec(
+        "CHK-29", "reset_token_expiry", "auth_session", ("INV-29",), frozenset({"POST"}),
+        ("an identity persona with a mailbox key",), "a reset request sends a token",
+        {"CHK-29.v1": "no_expiry: read the lifetime the response or the mail states (else inconclusive)"},
+        "the stated lifetime is missing, zero or longer than a day", ("reset request",), "state_change", (),
+        inv29_reset_token_expiry),
+    CheckSpec(
+        "CHK-30", "account_takeover", "auth_session", ("INV-30",), frozenset({"PATCH"}),
+        ("an identity persona with a spare address standing for the attacker's mailbox",),
+        "the persona signs in (step 1 of the chain)",
+        {"CHK-30.v1": "takeover: e-mail change without proof, reset mail to the new address, new password, "
+                      "sign in"},
+        "every step of the chain succeeds; a blocked step ends the chain and is not a finding",
+        ("each step of the chain",), "state_change", (), inv30_account_takeover),
+    # -- injection, server side and API hygiene (surface_checks.py) ----------------------------------------
+    CheckSpec(
+        "CHK-12", "sql_injection", "injection", ("INV-12",), frozenset({"GET"}),
+        ("a recorded GET with a text query parameter",), "the recorded query returns rows",
+        {"CHK-12.v1": "boolean: the parameter with an always-true, then an always-false condition"},
+        "true returns the normal rows and false returns none (no UNION, no extraction)",
+        ("normal query", "true and false variants"), "read", (), inv12_sql_injection, replays=(1, 0)),
+    CheckSpec(
+        "CHK-13", "ssrf", "server_side", ("INV-13",), frozenset({"POST"}),
+        ("a URL field in the mapped request", "an admin test account"),
+        "the endpoint answers for a public address",
+        {"CHK-13.v1": "internal_address: a cloud metadata address instead"},
+        "the response carries internal metadata", ("internal-address response",), "read", (), inv13_ssrf),
+    CheckSpec(
+        "CHK-14", "unsigned_webhook", "server_side", ("INV-14",), frozenset({"POST"}),
+        ("a recorded journey creates a booking", "the supplier callback contract (booking id + status)"),
+        "our own new booking is waiting for payment",
+        {"CHK-14.v1": "unsigned: a callback marking our booking confirmed, with no signature"},
+        "our booking is marked paid without a payment", ("forged callback", "booking read after it"),
+        "money", (), inv14_unsigned_webhook, replays=(1, 1), target_sends=(1, 1)),
+    CheckSpec(
+        "CHK-15", "file_access", "server_side", ("INV-15",), frozenset({"POST"}),
+        ("file name, content type and content fields in the mapped request", "an own-tenant record id"),
+        "a small PNG scan is accepted and stored in the upload folder",
+        {"CHK-15.v1": "content_type: an HTML file declared as text/html",
+         "CHK-15.v2": "path_traversal: a PNG whose name climbs out of the upload folder"},
+        "the HTML is accepted, or the file is stored outside the upload folder (both deleted afterwards)",
+        ("violating upload",), "state_change", (), inv15_file_access),
+    CheckSpec(
+        "CHK-16", "error_leak", "api_hygiene", ("INV-16",), frozenset({"GET"}),
+        ("an id in the path",), "a well-formed id gets an ordinary answer",
+        {"CHK-16.v1": "malformed_id: an id the server cannot parse"},
+        "the error response holds a stack trace", ("error response",), "read", (), inv16_error_leak),
+    CheckSpec(
+        "CHK-31", "rate_limit", "api_hygiene", ("INV-31",), frozenset({"POST"}),
+        ("the attacker persona", "the login endpoint"), "a login works",
+        {"CHK-31.v1": "no_rate_limit: a burst of 5 logins (inside our own rate cap); stop at the first sign "
+                      "of a limit"},
+        "no 429 and no RateLimit or Retry-After header in the burst (low severity)", ("last login",),
+        "read", (), inv31_rate_limit),
+    CheckSpec(
+        "CHK-32", "anonymous_access", "access_control", ("INV-32",), frozenset({"GET"}),
+        ("an endpoint new in this deploy", "a signed-in call works"), "a signed-in call works",
+        {"CHK-32.v1": "anonymous: the same call without credentials"},
+        "the anonymous call gets the data", ("anonymous response",), "read", (), inv32_anonymous_access),
+    CheckSpec(
+        "CHK-33", "open_redirect", "api_hygiene", ("INV-33",), frozenset({"GET"}),
+        ("a redirect parameter in the mapped query",), "a destination on this site is followed",
+        {"CHK-33.v1": "off_site: a destination on a reserved .invalid host (never followed)"},
+        "the redirect points to the other site", ("redirect response",), "read", (), inv33_open_redirect),
+    CheckSpec(
+        "CHK-34", "unsigned_token", "auth_session", ("INV-34",), frozenset({"GET"}),
+        ("a token endpoint on the same API",), "the signed token is accepted",
+        {"CHK-34.v1": "alg_none: the same claims with alg none and no signature"},
+        "the unsigned token is accepted", ("unsigned-token response",), "read", (), inv34_unsigned_token),
+    CheckSpec(
+        "CHK-35", "template_injection", "injection", ("INV-35",), frozenset({"POST"}),
+        ("a template text field in the mapped request",), "plain text is rendered as sent",
+        {"CHK-35.v1": "expression: an arithmetic canary {{7*191}}"},
+        "the response holds the result (1337) instead of the text", ("canary response",), "read", (),
+        inv35_template_injection),
 ]
 
 CHECKS: dict[str, CheckSpec] = {s.id: s for s in _SPECS}
