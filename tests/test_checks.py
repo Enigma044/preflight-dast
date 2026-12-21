@@ -8,7 +8,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
 
 from preflight.discovery.invariant_schema import CheckPlan
 from preflight.discovery.invariants import propose_invariants
@@ -62,7 +61,7 @@ SWITCH = {inv: spec[4] for inv, spec in RULE_PLANS.items()} | {"INV-06": "S11"}
 @pytest.fixture(scope="module")
 def live(tmp_path_factory):
     d = tmp_path_factory.mktemp("live")
-    from tests.conftest import SAFETY, free_port
+    from tests.conftest import SAFETY, free_port, start_server
 
     port = free_port()
     for name in ("scope.yaml", "limits.yaml", "reserved_actions.yaml"):
@@ -71,11 +70,7 @@ def live(tmp_path_factory):
                                                             "requests_per_second: 500")
         text = text.replace("burst: 10", "burst: 500")
         (d / name).write_text(text)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    t = threading.Thread(target=server.run, daemon=True)
-    t.start()
-    while not server.started:
-        time.sleep(0.05)
+    server, t = start_server(app, port)
     (d / "j.har").write_text(json.dumps(gen_data.journeys()))
     yield d, f"http://127.0.0.1:{port}"
     server.should_exit = True

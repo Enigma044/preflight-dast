@@ -5,13 +5,10 @@ shadow route. Also checks the inferred OpenAPI with an OpenAPI 3 validator."""
 import json
 import random
 import re
-import threading
-import time
 from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
 import yaml
 from openapi_spec_validator import validate
 
@@ -27,7 +24,7 @@ from preflight.safety.gateway import Gateway
 from target import gen_data
 from target.app import app
 from target.store import DEPLOY_TOKEN
-from tests.conftest import SAFETY, free_port
+from tests.conftest import SAFETY, free_port, start_server
 from tests.test_discovery_live import rebuild, requests_sent, templates_of
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,13 +43,7 @@ def inventory(tmp_path_factory, api_map_dict):
         text = re.sub(r"- 8000", f"- {port}", (SAFETY / name).read_text())
         text = text.replace("requests_per_second: 6", "requests_per_second: 500")
         (d / name).write_text(text.replace("burst: 10", "burst: 500"))
-    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    th = threading.Thread(target=srv.run, daemon=True)
-    th.start()
-    deadline = time.monotonic() + 15
-    while not srv.started:
-        assert th.is_alive() and time.monotonic() < deadline, f"target did not start on port {port}"
-        time.sleep(0.05)
+    srv, th = start_server(app, port)
     base = f"http://127.0.0.1:{port}"
     r = httpx.post(base + "/_deploy", headers={"x-deploy-token": DEPLOY_TOKEN},
                    json={"version": "v1.0.0", "mode": "vulnerable", "reset": True})

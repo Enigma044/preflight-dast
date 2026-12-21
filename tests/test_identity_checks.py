@@ -15,7 +15,6 @@ import time
 
 import httpx
 import pytest
-import uvicorn
 
 from preflight.discovery.invariant_schema import CheckPlan
 from preflight.execution.client import ApiClient
@@ -77,7 +76,7 @@ def plan_of(inv, kind, method, endpoint):
 
 @pytest.fixture(scope="module")
 def live(tmp_path_factory):
-    from tests.conftest import SAFETY, free_port
+    from tests.conftest import SAFETY, free_port, start_server
 
     d = tmp_path_factory.mktemp("live7")
     port = free_port()
@@ -86,11 +85,7 @@ def live(tmp_path_factory):
         text = re.sub(r"- 8000", f"- {port}", text).replace("requests_per_second: 6",
                                                             "requests_per_second: 500")
         (d / name).write_text(text.replace("burst: 10", "burst: 500"))
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    t = threading.Thread(target=server.run, daemon=True)
-    t.start()
-    while not server.started:
-        time.sleep(0.05)
+    server, t = start_server(app, port)
     (d / "j.har").write_text(json.dumps(gen_data.journeys()))
     (d / "accounts.yaml").write_text(json.dumps({"personas": gen_data.identity_personas()}))
     yield d, f"http://127.0.0.1:{port}"

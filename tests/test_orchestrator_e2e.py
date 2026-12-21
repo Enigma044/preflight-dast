@@ -8,7 +8,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
 
 from preflight.discovery.rulebook import Rulebook
 from preflight.execution.oracle import Account
@@ -21,7 +20,7 @@ from preflight.safety.vault import load_personas
 from target import gen_data
 from target.app import app
 from target.store import DEPLOY_TOKEN, PASSWORD
-from tests.conftest import SAFETY, free_port
+from tests.conftest import SAFETY, free_port, start_server
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -65,13 +64,7 @@ def rig(tmp_path):
         t = (SAFETY / name).read_text()
         t = re.sub(r"- 8000", f"- {port}", t).replace("requests_per_second: 6", "requests_per_second: 500")
         (pol / name).write_text(t.replace("burst: 10", "burst: 500"))
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    th = threading.Thread(target=server.run, daemon=True)
-    th.start()
-    deadline = time.monotonic() + 15
-    while not server.started:  # fail, never hang, if the server could not start (port taken)
-        assert th.is_alive() and time.monotonic() < deadline, f"target did not start on port {port}"
-        time.sleep(0.05)
+    server, th = start_server(app, port)  # fails, never hangs, if the server could not start (port taken)
     base = f"http://127.0.0.1:{port}"
 
     def deploy(version, mode, reset, patched=(), features=()):
