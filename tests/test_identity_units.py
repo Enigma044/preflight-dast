@@ -15,6 +15,7 @@ from preflight.safety import redaction
 from preflight.safety.errors import PolicyError, ScopeViolation
 from preflight.safety.gateway import Scope
 from preflight.safety.vault import Persona, VaultError, load_personas
+from preflight.triage.triage import owner_for
 from target import gen_data
 from tests.conftest import SAFETY
 
@@ -160,3 +161,16 @@ def test_the_webhook_plan_approval_names_the_unsigned_callback():
     ("/\\preflight-canary.invalid", "preflight-canary.invalid"), ("http://[::1]:80/", "::1")])
 def test_the_redirect_host_is_read_as_a_browser_would(location, host):
     assert _host(location) == host
+
+
+# -- ownership of the new routes ----------------------------------------------------------------------------
+@pytest.mark.parametrize(("endpoint", "team"), [
+    ("/api/v1/partner/bookings", "partner-api"),  # S36, the partner API behind the agency API's prefix
+    ("/partner/v1/rates", "platform-engineering"),  # an outside partner host's route: not this team's
+    ("/webhooks/supplier", "supplier-integrations"),
+    ("/api/v1/customers/{customer_id}/documents", "customer-data"),
+    ("/api/v1/agency/templates/preview", "agency-portal"),
+    ("/api/v1/me/password", "identity-and-access"),
+])
+def test_the_new_routes_have_their_owners(endpoint, team):
+    assert owner_for(endpoint)["team"] == team

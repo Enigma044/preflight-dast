@@ -5,7 +5,7 @@ rules:
   - {path_regex: '/admin/|/users', team: identity-and-access, contact: iam@waypoint.test}
   - {path_regex: '/auth/|/me(/|$)|/agency/profile', team: identity-and-access, contact: iam@waypoint.test}
   - {path_regex: '^/webhooks?/|/suppliers/', team: supplier-integrations, contact: suppliers@waypoint.test}
-  - {path_regex: '/partner/', team: partner-api, contact: partners@waypoint.test}
+  - {path_regex: '^/api/v[0-9]+/partner/', team: partner-api, contact: partners@waypoint.test}
   - {path_regex: '/customers/[^/]+/documents', team: customer-data, contact: customer-data@waypoint.test}
   - {path_regex: '/agency/templates', team: agency-portal, contact: portal@waypoint.test}
   - {path_regex: '/internal/|/debug', team: platform-sre, contact: sre@waypoint.test}
