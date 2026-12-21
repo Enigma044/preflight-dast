@@ -10,6 +10,8 @@ Shape of the logs (what inventory should later discover):
 * shadow: /internal/debug/config and the supplier webhook, rare and from internal callers,
   never referenced by the front-end bundle;
 * zombie: the retired supplier callback /webhooks/supplier/v1 (S38), nothing in the last 40 days.
+* active: Issue 7's routes (password change, documents, redirect, partner API, template preview), a little
+  traffic each day.
 
 ``access_logs.export.json`` declares the export's window, sampling and covered paths (Issue 8).
 
@@ -84,6 +86,18 @@ LATER = [
     ("GET", "/api/v1/admin/tenants/{tenant}/users", 1, ("admin",)),
 ]
 
+# Issue 7's routes in daily use: password change, passport scans, the post-login redirect, the partner API
+# and template previews. Without traffic the inventory would call these live routes unused.
+BRIEF = [
+    ("POST", "/api/v1/me/password", 1, ("admin", "agent", "sub_agent")),
+    ("POST", "/api/v1/customers/{customer}/documents", 2, ("agent", "admin")),
+    ("DELETE", "/api/v1/customers/{customer}/documents/{document}", 1, ("agent", "admin")),
+    ("GET", "/api/v1/auth/continue", 3, ("admin", "agent", "sub_agent")),
+    ("POST", "/api/v1/partner/token", 1, ("agent",)),
+    ("GET", "/api/v1/partner/bookings", 2, ("agent",)),
+    ("POST", "/api/v1/agency/templates/preview", 1, ("admin", "agent")),
+]
+
 
 def _fill(template: str, rnd: random.Random) -> str:
     if "{pnr}" in template:  # drawn only here, so the older templates use the stream as before
@@ -144,6 +158,16 @@ def access_logs(days: int, rnd: random.Random) -> list[dict]:
         if 40 <= d < 90 and d % 6 == 0:  # S38: the retired supplier callback, silent for the last 40 days
             ts = day.replace(hour=later.randint(0, 23), minute=later.randint(0, 59), second=0)
             rows.append(_line(ts, "POST", "/webhooks/supplier/v1", "agent", later, "supplier-ip-legacy"))
+    brief = random.Random(later.getrandbits(64))  # Issue 7, drawn last: the rows above do not change
+    brief_weights = [w for _, _, w, _ in BRIEF]
+    for d in range(days):
+        day = ANCHOR - timedelta(days=d)
+        for _ in range(brief.randint(2, 5)):
+            method, tmpl, _, roles = brief.choices(BRIEF, brief_weights)[0]
+            ts = day.replace(hour=brief.randint(4, 17), minute=brief.randint(0, 59),
+                             second=brief.randint(0, 59))
+            path = _fill(tmpl.replace("{document}", f"DOC-{brief.randint(1, 40):04d}"), brief)
+            rows.append(_line(ts, method, path, brief.choice(roles), brief, "partner-ip"))
     rows.sort(key=lambda r: r["ts"])
     return rows
 
