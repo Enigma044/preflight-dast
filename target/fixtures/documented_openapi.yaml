@@ -1,0 +1,44 @@
+# Synthetic partner API documentation given to Preflight as input (Issue 8): the "documented" source.
+# Kept apart from the OpenAPI Preflight infers (out/openapi.json); only its operation list is read.
+openapi: 3.0.3
+x-synthetic: true
+info:
+  title: Waypoint partner API (synthetic documentation)
+  version: "1.0"
+paths:
+  /api/v1/auth/login:
+    post: {summary: Log in, responses: {"200": {description: A session token}}}
+  /api/v1/me:
+    get: {summary: The caller, responses: {"200": {description: The caller's profile}}}
+  /api/v1/search:
+    get: {summary: Search hotels, responses: {"200": {description: Offers}}}
+  /api/v1/holds:
+    post: {summary: Hold an offer, responses: {"200": {description: A hold}}}
+  /api/v1/bookings:
+    get: {summary: List bookings, responses: {"200": {description: Bookings}}}
+    post: {summary: Book a hold, responses: {"200": {description: A booking}}}
+  /api/v1/bookings/{id}:
+    get:
+      summary: Read a booking
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses: {"200": {description: A booking}}
+  /api/v1/bookings/{id}/pay:
+    post:
+      summary: Pay a booking
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses: {"200": {description: Paid}}
+  /api/v1/bookings/{id}/cancel:
+    post:
+      summary: Cancel a booking
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses: {"200": {description: Cancelled}}
+  /api/v1/bookings/{id}/ticket:
+    post:
+      summary: Issue the ticket
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses: {"200": {description: Ticketed}}
+  /api/v1/invoices/{id}:
+    get:
+      summary: Read an invoice
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses: {"200": {description: An invoice}}

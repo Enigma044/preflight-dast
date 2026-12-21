@@ -52,6 +52,9 @@ RULE_PLANS = {
         "rebook_consistency", "POST", "/api/v1/bookings/{booking_id}/rebook", {}, "S31"),
     "INV-24@POST /api/v1/wallet/payouts": ("balance_floor", "POST", "/api/v1/wallet/payouts", {}, "S32"),
 }
+# Issue 8: the old version that still answers a read with no credentials, which the current one refuses (S16)
+RULE_PLANS["INV-17@GET /api/v0/bookings/{booking_id}"] = (
+    "legacy_version_parity", "GET", "/api/v0/bookings/{booking_id}", {}, "S16")
 VULNERABLE.update({inv: "finding" for inv in RULE_PLANS})
 SWITCH = {inv: spec[4] for inv, spec in RULE_PLANS.items()} | {"INV-06": "S11"}
 

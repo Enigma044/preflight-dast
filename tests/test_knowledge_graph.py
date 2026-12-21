@@ -9,7 +9,10 @@ import yaml
 from fastapi.testclient import TestClient
 
 from preflight.execution.oracle import Account
-from preflight.inventory.classifier import classify
+from preflight.inventory.classifier import Inputs, classify
+from preflight.inventory.policy import load_inventory_policy
+from preflight.inventory.sources import LogExport
+from preflight.inventory.telemetry import assess_window
 from preflight.knowledge.builder import Evidence, build_graph
 from preflight.knowledge.graph import GraphError, KnowledgeGraph, merge
 from preflight.knowledge.inventory import InventoryError, load_inventory
@@ -46,7 +49,10 @@ def evidence(tmp_path_factory):
     steps = load_steps(d / "j.har")
     add_to_map(amap, steps)
     add_logs_to_map(amap, d / "l90.jsonl")
-    labels = classify(amap, read_logs(d / "l30.jsonl"), read_logs(d / "l90.jsonl"))
+    # Issue 8: a zombie needs a complete log window, so the declared export comes with the logs
+    window = assess_window(rows, 0, LogExport.model_validate(gen_data.log_export(90)),
+                           load_inventory_policy().window)
+    labels = classify(amap, read_logs(d / "l30.jsonl"), read_logs(d / "l90.jsonl"), Inputs(window=window))
     _, routes = load_router_dump(d / "routes.json")
     return Evidence(amap, labels, steps, ACCOUNTS, routes=routes, inventory=load_inventory(INVENTORY),
                     confirmed=[("INV-02", "GET", "/api/v1/bookings/{booking_id}")])

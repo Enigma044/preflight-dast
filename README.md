@@ -41,8 +41,9 @@ human to confirm the invariants, runs 8 checks (5 produce proven findings), file
 finally sweeps every check on the fixed build (0 false positives). After the first round of checks it
 crawls the reads as each role and introspects the routes (read-only, about 100 requests), and it keeps
 the application knowledge graph up to date for both deploys. Output: `out/tickets/*.md`,
-`out/audit.jsonl`, `out/openapi.json` (generated from traffic, no spec), `out/knowledge_graph.json`
-and `docs/BENCHMARKS.md`. On 2026-12-15 one run took 66 s, against 45 s before the graph was added.
+`out/audit.jsonl`, `out/openapi.json` (generated from traffic, no spec), `out/knowledge_graph.json`,
+`out/inventory.md` (zombie, shadow and unproven endpoints, see `docs/INVENTORY.md`) and
+`docs/BENCHMARKS.md`. On 2026-12-15 one run took 66 s, against 45 s before the graph was added.
 
 The scripted stand-in for the human is called `demo-operator` and is announced on screen. It lives in
 `demo/`, outside the agent package.
@@ -245,7 +246,8 @@ seeds/       defender-only ground truth (git-ignored)
 demo/        make demo runner, config, recorded LLM responses
 bench/       scorer that compares tickets with the ground truth
 tests/       unit tests, live end-to-end tests, and the build-failing guards
-docs/        ARCHITECTURE, SAFETY, BENCHMARKS, DEMO_SCRIPT, KNOWLEDGE_GRAPH
+docs/        ARCHITECTURE, SAFETY, BENCHMARKS, DEMO_SCRIPT, KNOWLEDGE_GRAPH, INVENTORY
+tools/       optional helpers run by a person, outside the agent (per-role browser HAR recorder)
 ```
 
 ## Ownership

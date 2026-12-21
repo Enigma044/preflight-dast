@@ -212,6 +212,7 @@ def test_every_decision_file_is_covered_by_the_hash_check(policy, tmp_path):
     start_event = json.loads(gw.audit.path.read_text().splitlines()[0])
     hashed = set(start_event["data"]["policy_sha256"])
     assert hashed == {"scope", "limits", "reserved_actions", "ceiling", "sensitive_fields", "llm",
-                      "severity", "ownership", "fixes", "knowledge"}
+                      "severity", "ownership", "fixes", "knowledge",
+                      "inventory"}  # Issue 8: inventory.yaml, label thresholds and discovery budgets
     shipped = {p.stem for p in SAFETY.parent.rglob("*.yaml")}
     assert shipped <= hashed  # a new YAML policy file must be added to the check

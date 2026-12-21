@@ -18,6 +18,7 @@ _ID_SEGMENT = re.compile(
     r"|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
 )
 _PARAM = re.compile(r"\{[^}]+\}")
+_VERSION = re.compile(r"^v(\d+)$")
 
 
 def looks_like_id(value: str) -> bool:
@@ -81,8 +82,43 @@ def placeholder(value: Any) -> Any:
     return [] if isinstance(value, list) else {}
 
 
+def json_type(value: Any) -> str:
+    """The JSON Schema type of a value from a response (a type only: the value is never kept)."""
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    return {float: "number", str: "string", list: "array", dict: "object"}.get(type(value), "string")
+
+
 def path_params(template: str) -> list[str]:
     return [m[1:-1] for m in _PARAM.findall(template)]
+
+
+def current_version(key: str, keys: set[str]) -> str | None:
+    """The newest other version of an endpoint: ``GET /api/v0/x/{id}`` -> ``GET /api/v1/x/{id}``, or the
+    unversioned route a versioned one replaced (``POST /webhooks/supplier/v1`` ->
+    ``POST /webhooks/supplier``).
+    """
+    method, path = key.split(" ", 1)
+    segs = path.split("/")
+    for i, s in enumerate(segs):
+        if m := _VERSION.match(s):
+            newer = []
+            for other in keys:
+                om, op = other.split(" ", 1)
+                os_ = op.split("/")
+                same_rest = os_[:i] + os_[i + 1:] == segs[:i] + segs[i + 1:]
+                if om == method and len(os_) == len(segs) and same_rest:
+                    if (n := _VERSION.match(os_[i])) and int(n[1]) > int(m[1]):
+                        newer.append((int(n[1]), other))
+            if newer:
+                return max(newer)[1]
+            bare = f"{method} {'/'.join(segs[:i] + segs[i + 1:]) or '/'}"
+            if i == len(segs) - 1 and bare in keys:
+                return bare
+            return None
+    return None
 
 
 @dataclass
@@ -97,6 +133,7 @@ class Endpoint:
     examples: dict[str, set[str]] = field(default_factory=dict)  # path param -> example ids
     auth_seen: bool = False
     roles_seen: set[str] = field(default_factory=set)
+    response_types: dict[int, dict[str, str]] = field(default_factory=dict)  # status -> field -> JSON type
 
     @property
     def key(self) -> str:

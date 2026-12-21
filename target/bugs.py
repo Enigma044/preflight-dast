@@ -19,6 +19,11 @@ SCENARIO_BUG_IDS = ["S29"]  # S29: cross-tenant read of a booking's documents (f
 # beyond the balance, S33 two identical refunds sent together are both paid (a race between check and write).
 LOGIC_BUG_IDS = ["S30", "S31", "S32", "S33"]
 SCENARIO_BUG_IDS += LOGIC_BUG_IDS
+# Issue 8, API inventory: S38 a retired supplier callback (/webhooks/supplier/v1) the gateway still routes
+# and that still accepts unsigned updates. It is proved by the inventory report (a zombie with a current
+# version), not by a ticket, so it is not in bench/scenarios.yaml.
+INVENTORY_BUG_IDS = ["S38"]
+SCENARIO_BUG_IDS += INVENTORY_BUG_IDS
 FEATURES = {
     "booking_documents": "GET /api/v1/bookings/{bid}/documents, released in v1.2.0",
     # the same endpoint shipped for the mobile app only: the web bundle does not call it

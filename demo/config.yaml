@@ -7,6 +7,12 @@ inputs:
   logs_90d: target/data/access_90d.jsonl
   routes: target/data/routes.json                    # router dump published with the deploy (optional)
   service_inventory: target/service_inventory.yaml   # synthetic DNS / certificate / services (optional)
+  # API inventory inputs (optional; synthetic fixtures, never real telemetry)
+  log_export: target/data/access_logs.export.json    # window, sampling and paths the log export covers
+  documented_spec: target/fixtures/documented_openapi.yaml   # an OpenAPI document given as input
+  gateway_routes: target/fixtures/gateway_routes.yaml        # gateway / load-balancer route config
+  host_history: target/fixtures/host_history.yaml            # DNS and certificate history
+  archive: target/fixtures/archive_captures.json             # public-archive capture list, exported offline
 out_dir: out
 recordings_dir: demo/recordings
 approval_wait_seconds: 120

@@ -240,6 +240,9 @@ def main() -> int:
               f" (deliberate attempt: {shown.get('out_of_scope', 'not made')})")
         print(f" kill switch                    {shown.get('kill', 'not used (--manual)')}")
         print(f" audit chain valid              {saf['audit_chain_ok']} ({saf['audit_entries']} entries)")
+        inv = orch.rs.data.get("inventory_summary") or {}  # Issue 8: out/inventory.md
+        print(f" API inventory                  {', '.join(f'{k} {v}' for k, v in inv.get('labels', {}).items())}"
+              f"; hosts found, not tested: {', '.join(inv.get('hosts_not_tested', [])) or 'none'}")
         report = "docs/BENCHMARKS.md" if res["ground_truth"] else "docs/BENCHMARKS.md (committed; not rewritten)"
         print(f" tickets: out/tickets/*.md  | report: {report}  | audit: out/audit.jsonl")
         print(" metrics: out/metrics.json   | compare runs: make bench-perf")

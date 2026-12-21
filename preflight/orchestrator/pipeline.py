@@ -15,6 +15,7 @@ from preflight.recon.js_parser import add_js_to_map
 from preflight.recon.logs import add_logs_to_map, read_logs
 
 from .config import Config
+from .inventory import InventoryKeeper
 
 _SCRIPT = re.compile(r'<script[^>]+src="([^"]+)"')
 
@@ -28,15 +29,21 @@ class Recon:
     skipped: list[str] = field(default_factory=list)  # HAR entries left out, and why
 
 
-def build_map(cfg: Config, client: ApiClient) -> Recon:
-    """Fetch the front-end bundle through the gateway, read recorded journeys and logs, classify."""
+def build_map(cfg: Config, client: ApiClient, inventory: InventoryKeeper | None = None,
+              version: str = "") -> Recon:
+    """Fetch the front-end bundle through the gateway, read recorded journeys and logs, classify. With an
+    ``inventory`` keeper the bundle is recorded for this deploy and the labels use every inventory input."""
     amap = ApiMap()
     page = client.call("GET", "/", label="recon: index")
     for src in _SCRIPT.findall(page.raw):
-        add_js_to_map(amap, client.call("GET", src, label=f"recon: {src}").raw)
+        js = client.call("GET", src, label=f"recon: {src}").raw
+        add_js_to_map(amap, js)
+        if inventory is not None:
+            inventory.record_bundle(src, js, version)
     skipped: list[str] = []
     steps = load_steps(cfg.har, skipped)
     add_to_map(amap, steps)
     add_logs_to_map(amap, cfg.logs_90d)
-    labels = classify(amap, read_logs(cfg.logs_30d), read_logs(cfg.logs_90d))
+    labels = (inventory.classify(amap) if inventory is not None
+              else classify(amap, read_logs(cfg.logs_30d), read_logs(cfg.logs_90d)))
     return Recon(amap, labels, emit_openapi(amap, labels, "Inferred API"), steps, skipped)

@@ -28,9 +28,11 @@ ROOT = Path(__file__).resolve().parent.parent
 INV02_INVOICES = "INV-02@GET /api/v1/invoices/{invoice_id}"
 # every ticket the vulnerable v1.0.0 build must produce. The rule-based instances come from knowledge.yaml
 # with no LLM: S02 (invoice read), S03 (role), S05/S06 (client price/markup), S07 (pax), S10 (ticket),
-# S30 (coupon), S31 (rebook), S32 (payout).
+# S30 (coupon), S31 (rebook), S32 (payout), and (Issue 8) S16, the v0 booking read that answers with no
+# login while v1 refuses (INV-17).
 FIRST_DEPLOY = sorted(["INV-01", "INV-02", INV02_INVOICES, "INV-03", "INV-05", "INV-06", "INV-08",
                        "INV-06@POST /api/v1/bookings/{booking_id}/ticket",
+                       "INV-17@GET /api/v0/bookings/{booking_id}",
                        "INV-18@PATCH /api/v1/users/{user_id}", "INV-19@POST /api/v1/bookings",
                        "INV-20@POST /api/v1/bookings", "INV-21@POST /api/v1/holds",
                        "INV-22@POST /api/v1/bookings/{booking_id}/coupon",
@@ -313,9 +315,10 @@ def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
     # only the new endpoint's proposal needed a person after the first deploy
     book = [json.loads(x)["data"] for x in orch.gw.audit.path.read_text().splitlines()
             if json.loads(x)["event"] == "rulebook"]
-    # v1.0.0: 8 from the recorded LLM fixture + 21 knowledge.yaml instances. Issue 6 added 11 of them:
+    # v1.0.0: 8 from the recorded LLM fixture + 22 knowledge.yaml instances. Issue 6 added 11 of them:
     # INV-18..25 (8), INV-06 on ticket, and INV-07 (another agency) on the new coupon and rebook routes.
-    proposed = 29
+    # Issue 8 added INV-17 on GET /api/v0/bookings/{booking_id}, the one read with a newer version.
+    proposed = 30
     assert [b["new"] for b in book] == [proposed, 0, 1, 0]
     assert [b["carried"] for b in book[1:]] == [proposed, proposed, proposed + 1]
     docs_ticket = next(t for t in orch.tickets.all() if t["invariant_id"] == DOCS)

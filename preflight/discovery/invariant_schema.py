@@ -17,6 +17,7 @@ InvariantKind = Literal[
     "no_double_refund", "valid_transitions", "ownership_modify", "no_sensitive_exposure",
     "mass_assignment", "client_price_override", "client_markup_override", "quantity_bounds",
     "single_use_discount", "rebook_consistency", "balance_floor", "concurrent_refund",
+    "legacy_version_parity",  # Issue 8
 ]
 
 # id -> (kind, one-line statement); keep in step with specs/invariants.md
@@ -30,6 +31,7 @@ CATALOGUE: dict[str, tuple[str, str]] = {
     "INV-07": ("ownership_modify", "only the owning agency may cancel or modify a booking"),
     "INV-08": ("no_sensitive_exposure", "responses never expose sensitive fields or secrets"),
     # INV-09..16 are reserved for the identity/session/injection checks and INV-17 for the API inventory
+    "INV-17": ("legacy_version_parity", "an old API version refuses what its current version refuses"),
     "INV-18": ("mass_assignment", "a user cannot raise their own role or privileges"),
     "INV-19": ("client_price_override", "the stored price is the server's quote, not a client-sent total"),
     "INV-20": ("client_markup_override", "the markup is the agency's; a client-sent markup is ignored"),
@@ -58,6 +60,7 @@ ALLOWED_PARAMS: dict[str, set[str]] = {
     "rebook_consistency": set(),
     "balance_floor": set(),
     "concurrent_refund": set(),
+    "legacy_version_parity": set(),
 }
 
 HTTP_METHOD = r"^(GET|POST|PUT|PATCH|DELETE)$"

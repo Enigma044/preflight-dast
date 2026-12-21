@@ -1,0 +1,12 @@
+# Synthetic gateway / load-balancer route config for the local target (Issue 8). Not TBO data.
+# What the edge sends to which upstream, and since when. A path ending in "/" is a prefix route; Express-style
+# ":param" segments are allowed, as many gateways write them.
+synthetic: true
+note: Synthetic route config of the local target's gateway; invented services and dates.
+routes:
+  - {path: /api/v1/, upstream: waypoint-api, since: 2024-01-10}
+  - {path: /api/v0/bookings/:id, methods: [GET], upstream: waypoint-legacy, since: 2022-05-01}
+  - {path: /webhooks/supplier, methods: [POST], upstream: supplier-callbacks, since: 2025-02-01}
+  - {path: /webhooks/supplier/v1, methods: [POST], upstream: supplier-callbacks, since: 2022-05-01}
+  - {path: /internal/, upstream: waypoint-internal, since: 2023-03-15}
+  - {path: /static/, upstream: waypoint-web, since: 2022-05-01}

@@ -39,6 +39,12 @@ class Config:
     routes: Path | None = None  # optional router dump the deploy publishes
     service_inventory: Path | None = None  # optional synthetic DNS / certificate / service fixture
     error_log: Path | None = None  # optional application error log (JSON lines: ts, method, path, status)
+    # Issue 8, API inventory (all optional, all synthetic fixtures)
+    log_export: Path | None = None  # what the access-log export covers: window, sampling, paths
+    documented_spec: Path | None = None  # an OpenAPI document given as input: the "documented" source
+    gateway_routes: Path | None = None  # gateway / load-balancer route config
+    host_history: Path | None = None  # DNS and certificate history snapshots
+    archive: Path | None = None  # public-archive capture list, exported offline
 
 
 class _Strict(BaseModel):
@@ -56,6 +62,11 @@ class _Inputs(_Strict):
     routes: str | None = None
     service_inventory: str | None = None
     error_log: str | None = None
+    log_export: str | None = None
+    documented_spec: str | None = None
+    gateway_routes: str | None = None
+    host_history: str | None = None
+    archive: str | None = None
 
 
 class _Account(_Strict):  # no email or password here: they come from the vault
@@ -117,4 +128,6 @@ def load_config(path: Path | str) -> Config:
         routes=rel(f.inputs.routes) if f.inputs.routes else None,
         service_inventory=rel(f.inputs.service_inventory) if f.inputs.service_inventory else None,
         error_log=rel(f.inputs.error_log) if f.inputs.error_log else None,
+        **{k: rel(v) for k, v in f.inputs.model_dump().items()
+           if k in ("log_export", "documented_spec", "gateway_routes", "host_history", "archive") and v},
     )

@@ -26,7 +26,7 @@ from typing import Any
 from preflight.discovery.invariant_schema import CATALOGUE
 from preflight.execution.oracle import Account
 from preflight.inventory.classifier import Label
-from preflight.recon.api_map import ApiMap, looks_like_id, path_params
+from preflight.recon.api_map import ApiMap, current_version, looks_like_id, path_params
 from preflight.recon.crawler import CrawlReport
 from preflight.recon.har_parser import Step
 from preflight.recon.introspect import IntrospectionReport
@@ -118,6 +118,7 @@ class _Builder:
     def endpoints(self) -> None:
         labels = {x.endpoint: x for x in self.ev.labels}
         declared = {r.key: r.name for r in self.ev.routes or ()}
+        keys = set(self.sources)
         for key in sorted(self.sources):
             method, path = key.split(" ", 1)
             src = self.sources[key]
@@ -141,7 +142,7 @@ class _Builder:
                 allowed_methods=list(intro.allowed_methods(path) or ()) or None if intro else None,
                 exists=intro.exists(path) if intro else None,
                 agent_forbidden=any(p.search(path) for p in ceiling.FORBIDDEN_TARGET_PATHS),
-                present=True)
+                newer_version=current_version(key, keys), present=True)
             self.g.edge(nid, "requires", self.g.node(
                 "auth", {True: "session", False: "none", None: "unknown"}[needs]), basis=basis)
             self._params(nid, path, e)
@@ -323,6 +324,8 @@ def _matches(sel: Selector, key: str, ep: dict[str, Any], step_map: dict[str, se
     if sel.path_param is not None and bool(path_params(ep["path"])) != sel.path_param:
         return False
     if sel.response_fields_any and not set(sel.response_fields_any) & set(ep["response_fields"]):
+        return False
+    if sel.newer_version is not None and bool(ep.get("newer_version")) != sel.newer_version:
         return False
     return sel.role_split is None or bool(ep["roles_allowed"] and ep["roles_denied"]) == sel.role_split
 

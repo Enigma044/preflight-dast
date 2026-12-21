@@ -1,0 +1,11 @@
+{
+ "synthetic": true,
+ "note": "Offline stand-in for a Wayback Machine capture list of the synthetic site. Invented captures; the single-egress rule forbids fetching public archives, so a person exports the list and Preflight reads the file.",
+ "captures": [
+  {"timestamp": "20240612093000", "url": "http://api.waypoint.test/", "status": 200, "mimetype": "text/html"},
+  {"timestamp": "20240612093001", "url": "http://api.waypoint.test/static/app.js", "status": 200, "mimetype": "application/javascript"},
+  {"timestamp": "20250114120000", "url": "http://api.waypoint.test/static/mobile/waypoint-android-1.4.0.js", "status": 200, "mimetype": "application/javascript"},
+  {"timestamp": "20250114120005", "url": "http://legacy.waypoint.test/api/v0/bookings/BK-1001", "status": 401, "mimetype": "application/json"},
+  {"timestamp": "20230302080000", "url": "http://partners-old.waypoint.test/static/partner-portal.js", "status": 200, "mimetype": "application/javascript"}
+ ]
+}

@@ -18,6 +18,7 @@ base:
   rebook_consistency: critical  # money leaves twice: credited to the new booking and refundable on the old
   balance_floor: critical       # money leaves: the credit line is paid out as cash
   concurrent_refund: critical   # money leaves twice: one refund paid two times
+  legacy_version_parity: high   # an old API version still answers what the current one refuses
 money_over_inr: 10000           # a per-attempt money impact at or above this raises severity one level
 secret_field_regex: 'secret|jwt|key|token|password|card'   # exposed secrets raise severity one level
 assumed_exploits_per_day: 10    # used only to illustrate daily exposure; labelled as an assumption

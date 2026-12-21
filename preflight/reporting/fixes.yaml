@@ -15,3 +15,4 @@ single_use_discount: "Record redemptions per booking (and per code limit) server
 rebook_consistency: "Move the payment in one transaction: zero amount_paid on the old booking when its credit goes to the new one, so only one booking can be refunded."
 balance_floor: "Check payout <= available balance inside the same transaction as the debit; never pay out the credit line as cash."
 concurrent_refund: "Make the check and the write one atomic step: lock the booking row (SELECT ... FOR UPDATE) or use a conditional update on refunded_total, and accept an idempotency key per refund."
+legacy_version_parity: "Decommission the old version (remove its route and its gateway entry) once its callers have moved; until then give it the same authentication and authorisation as the current version."
