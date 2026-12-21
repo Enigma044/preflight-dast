@@ -321,7 +321,8 @@ class Orchestrator:
         self._to("MAPPING", "building the API map from the bundle, recorded journeys and logs (no spec)")
         self.access.skip_to_end()  # the map reads the log up to here; the tail watches what comes after
         self.recon = build_map(self.cfg, self.client, self.inventory,
-                               self.snapshot.version if self.snapshot else "")
+                               self.snapshot.version if self.snapshot else "",
+                               self.snapshot.scripts if self.snapshot else ())
         counts: dict[str, int] = {}
         for lab in self.recon.labels:
             counts[lab.label] = counts.get(lab.label, 0) + 1
