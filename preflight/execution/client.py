@@ -18,7 +18,14 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from preflight.safety.gateway import ApprovalRequired, Gateway, GatewayError
+from preflight.safety.gateway import (
+    ApprovalRequired,
+    Gateway,
+    GatewayError,
+    PolicyError,
+    RequestRejected,
+    ScopeViolation,
+)
 from preflight.safety.redaction import redact_json, redact_text, redact_url
 
 APPROVAL_ROUNDS = 2  # human decisions one call may wait for: the first, and one re-filed approval
@@ -28,7 +35,13 @@ APPROVAL_POLL_S = 0.05
 
 
 class Inconclusive(Exception):
-    """The check could not run to a verdict (setup failed, approval denied or timed out)."""
+    """The check could not run to a verdict (setup failed, the target failed, a request was refused)."""
+
+
+class Blocked(Inconclusive):
+    """A safety rule stopped the check: an approval was denied or not given in time, the destination is out
+    of scope, or the policy refused the request. The verifier reports ``blocked_by_policy``, never a verdict
+    about the target."""
 
 
 class DeployPending(Exception):  # noqa: N818 - it is a signal, not an error
@@ -47,6 +60,9 @@ class Exchange:
     approval_id: str | None = None
     raw: str = field(default="", repr=False)  # unredacted; never persisted
     headers: dict[str, str] = field(default_factory=dict, repr=False)  # response headers; never persisted
+    # Which independent cause this violating request shows, when one check can prove several (INV-08). Each
+    # cause becomes its own finding. Empty: the check proves one cause.
+    cause: str = ""
 
     @property
     def ok(self) -> bool:
@@ -60,10 +76,11 @@ class Exchange:
 
     def evidence(self) -> dict[str, Any]:
         """Redacted, size-capped record safe to store in a ticket."""
-        return {"label": self.label, "actor": self.actor, "method": self.method,
-                "path": redact_url(self.path), "url": redact_url(self.url), "status": self.status,
-                "request_body": redact_json(self.request_body), "approval_id": self.approval_id,
-                "response": redact_text(self.raw, 600)}
+        rec = {"label": self.label, "actor": self.actor, "method": self.method,
+               "path": redact_url(self.path), "url": redact_url(self.url), "status": self.status,
+               "request_body": redact_json(self.request_body), "approval_id": self.approval_id,
+               "response": redact_text(self.raw, 600)}
+        return {**rec, "cause": self.cause} if self.cause else rec
 
 
 class ApiClient:
@@ -78,6 +95,9 @@ class ApiClient:
         self._plan: str | None = None  # the check plan the calls belong to
         self._plan_approval: str | None = None  # the granted plan approval they may ask to be covered by
         self._pending: Callable[[], str | None] | None = None  # see ``yielding``
+        # While a trial is recorded for its reproduction: (exchange, token, extra headers) per call. In memory
+        # only; ``preflight.execution.repro`` turns it into steps with every secret replaced.
+        self.transcript: list[tuple[Exchange, str | None, dict[str, str]]] | None = None
 
     def call(self, method: str, path: str, *, token: str | None = None, json: Any = None,
              params: dict[str, Any] | None = None, label: str = "", actor: str = "",
@@ -86,7 +106,8 @@ class ApiClient:
         if self._pending is not None:
             self._yield_if_pending()
         url = self.base + path
-        headers = {**(headers or {}), **({"Authorization": f"Bearer {token}"} if token else {})}
+        extra = dict(headers or {})
+        headers = {**extra, **({"Authorization": f"Bearer {token}"} if token else {})}
         purpose = f"{purpose}: {label}" if purpose and label and purpose != label else purpose or label
         approval_id = None
         key = uuid.uuid4().hex  # one logical call reaches the target at most once
@@ -101,13 +122,18 @@ class ApiClient:
                 # Ask a human only if a send will follow to use the answer. A re-filed approval (the last
                 # one expired or was spent while the request waited) gets one more round, no more.
                 if attempt == APPROVAL_ROUNDS:
-                    raise Inconclusive(f"{label}: approval {held.approval_id} was filed again after "
+                    raise Blocked(f"{label}: approval {held.approval_id} was filed again after "
                                        f"{APPROVAL_ROUNDS} human decisions; not asking again") from None
                 approval_id = self._wait(held.approval_id, label)
-            except GatewayError as exc:  # refused or failed; the gateway has already audited why
+            except (PolicyError, ScopeViolation, RequestRejected) as exc:  # refused by policy; audited
+                raise Blocked(str(exc)) from exc
+            except GatewayError as exc:  # the rate wait or the exchange failed; the gateway audited why
                 raise Inconclusive(str(exc)) from exc
-        return Exchange(label, actor, method.upper(), path, url, resp.status, json,
-                        approval_id, resp.text, {k.lower(): v for k, v in resp.headers.items()})
+        ex = Exchange(label, actor, method.upper(), path, url, resp.status, json,
+                      approval_id, resp.text, {k.lower(): v for k, v in resp.headers.items()})
+        if self.transcript is not None:
+            self.transcript.append((ex, token, extra))
+        return ex
 
     @contextlib.contextmanager
     def yielding(self, pending: Callable[[], str | None]) -> Iterator[None]:
@@ -159,15 +185,15 @@ class ApiClient:
             self.gw.killswitch.check()
             rec = self.gw.plan_approvals.get(approval_id)
             if rec is None:
-                raise Inconclusive(f"plan approval {approval_id} expired before anyone decided")
+                raise Blocked(f"plan approval {approval_id} expired before anyone decided")
             if rec["status"] == "approved":
                 return approval_id
             if rec["status"] == "denied":
                 self.gw.audit.append("approval_denied", approval_id=approval_id, denied_by=rec["decided_by"],
                                      reason=rec.get("reason", ""), plan=rec["binding"]["plan"])
-                raise Inconclusive(f"plan approval {approval_id} denied: {rec.get('reason', '')}")
+                raise Blocked(f"plan approval {approval_id} denied: {rec.get('reason', '')}")
             self._sleep(APPROVAL_POLL_S)
-        raise Inconclusive(f"plan approval {approval_id} not decided within {self.approval_wait_s:.0f}s")
+        raise Blocked(f"plan approval {approval_id} not decided within {self.approval_wait_s:.0f}s")
 
     def _wait(self, approval_id: str, label: str) -> str:
         if self.on_wait:
@@ -181,6 +207,6 @@ class ApiClient:
             if rec and rec["status"] == "denied":
                 self.gw.audit.append("approval_denied", approval_id=approval_id, denied_by=rec["decided_by"],
                                      reason=rec.get("reason", ""))
-                raise Inconclusive(f"approval {approval_id} denied: {rec.get('reason', '')}")
+                raise Blocked(f"approval {approval_id} denied: {rec.get('reason', '')}")
             self._sleep(APPROVAL_POLL_S)
-        raise Inconclusive(f"approval {approval_id} not decided within {self.approval_wait_s:.0f}s")
+        raise Blocked(f"approval {approval_id} not decided within {self.approval_wait_s:.0f}s")

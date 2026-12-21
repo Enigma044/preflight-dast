@@ -139,7 +139,7 @@ def test_each_identity_variation_is_found_with_only_its_own_switch(harness, case
     base, ctx, gw, _ = harness
     deploy(base, "vulnerable", live_only=switch)
     v = verify(ctx, plan_of(inv, kind, method, endpoint))
-    assert v.status == "finding", (variation, v.status, v.reason)
+    assert v.status == "confirmed", (variation, v.status, v.reason)
     f = v.finding
     assert f.impact["variations"] == [variation]
     assert any(lb.startswith(f"variation {variation}:") for lb in _labels(f))
@@ -154,7 +154,7 @@ def test_identity_checks_are_clean_on_the_fixed_build(harness, case):
     base, ctx, gw, _ = harness
     deploy(base, "fixed")
     v = verify(ctx, plan_of(*case))
-    assert v.status == "clean", (case, v.status, v.reason)
+    assert v.status == "rejected", (case, v.status, v.reason)
     assert not ctx.personas.set_aside
 
 
@@ -190,7 +190,7 @@ def test_the_takeover_chain_is_one_finding_with_every_step_proven(harness):
     base, ctx, gw, _ = harness
     deploy(base, "vulnerable")
     v = verify(ctx, plan_of("INV-30", "account_takeover", "PATCH", EMAIL))
-    assert v.status == "finding", v.reason
+    assert v.status == "confirmed", v.reason
     chain = v.finding.impact["chain"]
     assert [c["result"] for c in chain] == ["proven"] * len(TAKEOVER_STEPS)
     assert v.finding.impact["furthest_step"] == len(TAKEOVER_STEPS) and v.finding.impact["restored"]
@@ -209,7 +209,7 @@ def test_a_blocked_step_ends_the_chain_and_is_not_a_takeover(harness, live_only)
     r = REGISTRY["account_takeover"](ctx, plan, True)
     assert not r.violated and r.control_ok and r.note.startswith("step 2 blocked")
     assert [c["result"] for c in r.impact["chain"]][:3] == ["proven", "blocked", "not reached"]
-    assert verify(ctx, plan).status == "clean"
+    assert verify(ctx, plan).status == "rejected"
 
 
 def test_the_chain_needs_only_the_missing_proof_when_the_new_address_is_the_attackers(harness):
@@ -217,7 +217,7 @@ def test_the_chain_needs_only_the_missing_proof_when_the_new_address_is_the_atta
     base, ctx, gw, _ = harness
     deploy(base, "vulnerable", live_only="S23")
     v = verify(ctx, plan_of("INV-30", "account_takeover", "PATCH", EMAIL))
-    assert v.status == "finding", v.reason
+    assert v.status == "confirmed", v.reason
 
 
 # -- every other check: vulnerable -> finding, fixed -> clean ------------------------------------------
@@ -227,7 +227,7 @@ def test_each_other_check_finds_its_switch(harness, case):
     base, ctx, gw, _ = harness
     deploy(base, "vulnerable", live_only=switch, features=features)
     v = verify(ctx, plan_of(inv, kind, method, endpoint))
-    assert v.status == "finding", (inv, v.status, v.reason)
+    assert v.status == "confirmed", (inv, v.status, v.reason)
     assert v.finding.control and v.finding.proof
     assert "Bearer eyJ" not in json.dumps(v.finding.to_dict())
     assert not ctx.personas.set_aside
@@ -239,7 +239,7 @@ def test_each_other_check_is_clean_on_the_fixed_build(harness, case):
     base, ctx, gw, _ = harness
     deploy(base, "fixed", features=features)
     v = verify(ctx, plan_of(inv, kind, method, endpoint))
-    assert v.status == "clean", (inv, v.status, v.reason)
+    assert v.status == "rejected", (inv, v.status, v.reason)
 
 
 def test_reset_token_expiry_is_reported_as_not_testable_in_one_run(harness):
@@ -257,7 +257,8 @@ def test_the_upload_check_deletes_every_file_it_uploaded(harness):
     deploy(base, "vulnerable")
     before = len(world.uploads)
     v = verify(ctx, plan_of("INV-15", "file_access", "POST", "/api/v1/customers/{customer_id}/documents"))
-    assert v.status == "finding" and set(v.finding.impact["variations"]) == {"content_type", "path_traversal"}
+    assert v.status == "confirmed"
+    assert set(v.finding.impact["variations"]) == {"content_type", "path_traversal"}
     assert len(world.uploads) == before
 
 
@@ -268,7 +269,7 @@ def test_the_webhook_check_only_marks_its_own_new_booking(harness):
     deploy(base, "vulnerable", live_only="S14")
     existing = {bid: b["status"] for bid, b in world.bookings.items()}
     v = verify(ctx, plan_of("INV-14", "unsigned_webhook", "POST", "/webhooks/supplier"))
-    assert v.status == "finding"
+    assert v.status == "confirmed"
     assert {bid: b["status"] for bid, b in world.bookings.items() if bid in existing} == existing
     made = [b for bid, b in world.bookings.items() if bid not in existing]
     assert len(made) == 2 and all(b["status"] == "paid" for b in made)  # one new booking per trial, ours

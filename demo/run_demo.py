@@ -32,6 +32,7 @@ from bench.metrics import clean_build_findings, collect  # noqa: E402
 from bench.score import score, write_report  # noqa: E402
 from preflight.discovery.rulebook import Rulebook  # noqa: E402
 from preflight.orchestrator.factory import build  # noqa: E402
+from preflight.reporting.tickets import TicketStore  # noqa: E402
 from preflight.safety.approval import ApprovalQueue, PlanApprovals  # noqa: E402
 from preflight.safety.errors import GatewayError  # noqa: E402
 from preflight.ui import decisions  # noqa: E402  (records each invariant decision on the audit chain)
@@ -74,10 +75,25 @@ def wait_up(url: str, seconds: float = 20) -> None:
 def operator(out: Path, stop: threading.Event, counts: dict, pace: float = 0.0) -> None:
     """Stand-in for the human: confirms what each deploy proposes (earlier decisions carry over, so
     after the first deploy only new or changed ones), approves each check plan's reserved requests once
-    (a plan approval), and any reserved request outside a plan approval one by one."""
+    (a plan approval), any reserved request outside a plan approval one by one, and reviews each high or
+    critical finding waiting in Needs Review (confirms it, so it is ticketed and exported)."""
     book, queue = Rulebook(out / "rulebook.json"), ApprovalQueue(out / "approvals.json")
-    plans = PlanApprovals(out / "plan_approvals.json")
+    plans, store, seen = PlanApprovals(out / "plan_approvals.json"), TicketStore(out), None
     while not stop.is_set():
+        mtime = store.path.stat().st_mtime if store.path.exists() else None
+        if mtime != seen:  # read the tickets only when they changed
+            seen = mtime
+            for t in store.all():
+                if t["status"] != "Needs Review":
+                    continue
+                try:
+                    time.sleep(pace)
+                    decisions.review_finding(store, t["id"], "confirm", OPERATOR,
+                                             "demo: the scripted reviewer accepts two reproductions with a "
+                                             "passing control")
+                    counts["reviewed"] += 1
+                except (KeyError, PermissionError, ValueError):
+                    pass
         if book.awaiting_confirmation():
             time.sleep(max(2.0, pace * 5))  # let the UI show the proposals first
             ids = decisions.confirm_invariants(book, OPERATOR)
@@ -196,7 +212,7 @@ def main() -> int:
         say("ci", "simulated deploy: v1.0.0")
 
         orch = build(ROOT / "demo" / "config.yaml")
-        stop, counts = threading.Event(), {"approved": 0, "plans": 0}
+        stop, counts = threading.Event(), {"approved": 0, "plans": 0, "reviewed": 0}
         if not args.manual:
             threading.Thread(target=operator, args=(out, stop, counts, args.pace), daemon=True).start()
             say("operator", f"scripted stand-in for the human is '{OPERATOR}' (use --manual to decide yourself)")
@@ -229,6 +245,9 @@ def main() -> int:
         else:
             print(" seeded issues found            not scored: seeds/seeds.yaml (private) is absent")
         print(f" findings / tickets resolved    {len(tickets)} / {resolved}")
+        print(f" reviewed by a named human      {counts['reviewed']} high/critical findings confirmed by "
+              f"{OPERATOR}; {sum(1 for t in tickets if t['status'] == 'Rejected')} rejected"
+              f" | exports: {len(list((out / 'exports').glob('*.json')))} files in out/exports/")
         print(f" new endpoint caught on v1.2.0  {', '.join(new_endpoint) or 'NO'}")
         print(f" regression reopened on v1.3.0  {', '.join(reopened) or 'NO'} (open until the next fix)")
         print(f" new race caught on v1.3.0      {', '.join(new_on_v13) or 'NO'}")

@@ -56,7 +56,8 @@ def test_ticket_contents_dedupe_and_history(tmp_path):
     store = TicketStore(tmp_path)
     tri = triage([finding(money_delta_inr=20000)])[0]
     t = store.file(tri, _plan(), "v1.0.0", 12.3)
-    assert t["id"] == "FIND-INV-01" and t["status"] == "Open" and t["severity"] == "critical"
+    # critical: it waits for a named human before it is ticketed (Issue 9 review gate; was "Open")
+    assert t["id"] == "FIND-INV-01" and t["status"] == "Needs Review" and t["severity"] == "critical"
     for key in ("owner", "evidence", "curl", "suggested_fix", "impact", "history", "plan"):
         assert t[key]
     again = store.file(tri, _plan(), "v1.0.0", 5.0)  # same finding: no second ticket

@@ -72,9 +72,9 @@ def inventory(tmp_path_factory, api_map_dict):
     intro = introspect(client, templates, gets, max_requests=200)
     graph = build_graph(Evidence(amap, labels=labels, introspection=intro), load_policy())
     checks = [{"id": "INV-01@GET /api/v1/bookings/{booking_id}", "kind": "tenant_isolation", "method": "GET",
-               "endpoint": "/api/v1/bookings/{booking_id}", "status": "clean"},
+               "endpoint": "/api/v1/bookings/{booking_id}", "status": "rejected"},
               {"id": f"INV-17@{V0}", "kind": "legacy_version_parity", "method": "GET",
-               "endpoint": "/api/v0/bookings/{booking_id}", "status": "finding"}]
+               "endpoint": "/api/v0/bookings/{booking_id}", "status": "confirmed"}]
     rep = keeper.write(amap, graph, checks, "v1.0.0")
     sent = requests_sent(gw)
     yield rep, out, sent, keeper

@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from preflight.discovery.rulebook import Rulebook
 from preflight.orchestrator.hooks import router as deploy_hooks
+from preflight.reporting.tickets import TicketStore
 from preflight.safety.approval import ApprovalQueue, PlanApprovals
 from preflight.safety.killswitch import KillSwitch
 
@@ -136,6 +137,35 @@ def reject_one(inv_id: str, who: Who) -> dict[str, str]:
     except (PermissionError, KeyError) as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"rejected": inv_id}
+
+
+def _finding_decision(ticket_id: str, by: str, reason: str, decide: Any) -> dict[str, Any]:
+    if not reason.strip():
+        raise HTTPException(422, "give a reason")
+    try:
+        t = decide(TicketStore(out_dir()), ticket_id, by, reason.strip())
+    except (PermissionError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(404, f"no ticket {exc}") from exc
+    return {"id": t["id"], "status": t["status"]}
+
+
+@app.post("/api/findings/{ticket_id}/confirm")
+def confirm_finding(ticket_id: str, who: Who) -> dict[str, Any]:
+    return _finding_decision(ticket_id, _human(who), who.reason,
+                             lambda s, i, by, r: decisions.review_finding(s, i, "confirm", by, r))
+
+
+@app.post("/api/findings/{ticket_id}/reject")
+def reject_finding(ticket_id: str, who: Who) -> dict[str, Any]:
+    return _finding_decision(ticket_id, _human(who), who.reason,
+                             lambda s, i, by, r: decisions.review_finding(s, i, "reject", by, r))
+
+
+@app.post("/api/findings/{ticket_id}/accept-risk")
+def accept_finding_risk(ticket_id: str, who: Who) -> dict[str, Any]:
+    return _finding_decision(ticket_id, _human(who), who.reason, decisions.accept_risk)
 
 
 @app.post("/api/kill")

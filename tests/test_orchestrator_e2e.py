@@ -53,6 +53,21 @@ FIRST_DEPLOY = sorted(["INV-01", "INV-02", INV02_INVOICES, "INV-03", "INV-05", "
                        "INV-33@GET /api/v1/auth/continue", "INV-34@GET /api/v1/partner/bookings",
                        "INV-35@POST /api/v1/agency/templates/preview"])
 TAKEOVER = "INV-30@PATCH /api/v1/agency/profile/email"
+# Issue 9: INV-08 is two independent findings, so two tickets: lower roles read internal and personal fields
+# on the booking read (S15), and the internal debug route answers with no login (S17)
+FIRST_TICKETS = sorted(FIRST_DEPLOY + ["INV-08"])
+
+
+def opened(t):
+    """The events a ticket is filed with (Issue 9): high and critical findings wait for a named human."""
+    review = t["severity"] in ("high", "critical")
+    return ["new", "needs review"] if review else ["new", "confirmed", "ticketed"]
+
+
+def resolved_by_retest(t):
+    """...and then a retest on the fixed build: a ticketed finding records the deploy as a candidate fix."""
+    review = t["severity"] in ("high", "critical")
+    return opened(t) + (["retesting"] if review else ["fix deployed", "retesting"]) + ["resolved"]
 
 
 @pytest.fixture
@@ -141,24 +156,31 @@ def test_full_loop_deploy_to_auto_close(rig):
 
     tickets = orch.tickets.all()
     # INV-02 also runs on the invoice read because a knowledge.yaml rule matches it (S02)
-    assert sorted(t["invariant_id"] for t in tickets) == FIRST_DEPLOY
+    assert sorted(t["invariant_id"] for t in tickets) == FIRST_TICKETS
     assert all(t["status"] == "Resolved" for t in tickets)
     for t in tickets:
         assert t["owner"]["team"] and t["curl"] and t["suggested_fix"] and t["impact"]
-        assert [h["event"] for h in t["history"]] == ["opened", "resolved"]
+        assert t["severity_reasons"] and t["confidence"] and t["repro"] and t["root_cause_key"]
+        assert [h["event"] for h in t["history"]] == resolved_by_retest(t)  # was ["opened", "resolved"]
+        assert all(h["version"] in ("v1.0.0", "v1.1.0") and h["ts"] for h in t["history"])
+        assert t["time_to_fix_s"] >= 0 and t["time_to_retest_s"] >= 0 and t["resolved_on_version"] == "v1.1.0"
+    inv08 = sorted((t["cause"], t["endpoint"]) for t in tickets if t["invariant_id"] == "INV-08")
+    assert inv08 == [("internal-route", "/internal/debug/config"),
+                     ("role-fields", "/api/v1/bookings/{booking_id}")]
     assert orch.sweeps == {"v1.1.0": []}  # the regression sweep of the fixed build found nothing
     # the account-takeover chain ran through the orchestrator: one finding with every step proven on the
     # vulnerable build; on the fixed build its check is clean (step 2 is refused), and so is every legitimate
     # flow the fixed build's sweep ran
     chain = next(t for t in tickets if t["invariant_id"] == TAKEOVER)
     assert chain["kind"] == "account_takeover" and chain["severity"] == "critical"
-    assert orch.checks[TAKEOVER]["status"] == "finding"
+    assert orch.checks[TAKEOVER]["status"] == "confirmed"
     assert chain["history"][-1]["event"] == "resolved" and "step 2 blocked" in chain["history"][-1]["detail"]
 
-    # INV-08 keeps every violating request: the booking read (PII, margin) and the debug route
-    inv08 = next(t for t in tickets if t["invariant_id"] == "INV-08")
-    leaked = {e["path"].rsplit("/", 1)[0] for e in inv08["evidence"]["proof"]}
-    assert {"/api/v1/bookings", "/internal/debug"} <= leaked
+    # INV-08 keeps every violating request, now split by cause (Issue 9; was one ticket holding both): the
+    # booking read (PII, margin) on one ticket and the debug route on the other, each with only its own proof
+    leaked = {t["cause"]: {e["path"].rsplit("/", 1)[0] for e in t["evidence"]["proof"]}
+              for t in tickets if t["invariant_id"] == "INV-08"}
+    assert leaked == {"role-fields": {"/api/v1/bookings"}, "internal-route": {"/internal/debug"}}
 
     # milestones for metrics.json, in order, for both deploys
     m1, m2 = orch.rs.data["milestones"]["v1.0.0"], orch.rs.data["milestones"]["v1.1.0"]
@@ -227,7 +249,7 @@ def test_kill_switch_pauses_the_run(rig):
     threading.Thread(target=give_up, daemon=True).start()
     assert orch.run() == "paused"
     assert orch.state == "PAUSED_SAFETY" and orch.rs.data["safety"]["kill_switch"] is True
-    assert orch.tickets.all() == [] or all(t["status"] == "Open" for t in orch.tickets.all())
+    assert all(t["status"] in ("Needs Review", "Ticketed") for t in orch.tickets.all())
 
 
 def test_a_named_person_releases_the_kill_switch_and_the_run_carries_on(rig):
@@ -250,7 +272,7 @@ def test_a_named_person_releases_the_kill_switch_and_the_run_carries_on(rig):
     stop_after(orch, 1)
     assert orch.run() == "stopped"
     assert seen == ["PAUSED_SAFETY"]  # it waited for the person
-    assert sorted(t["invariant_id"] for t in orch.tickets.all()) == FIRST_DEPLOY  # the deploy was finished
+    assert sorted(t["invariant_id"] for t in orch.tickets.all()) == FIRST_TICKETS  # the deploy was finished
     msgs = [e["msg"] for e in orch.rs.data["events"]]
     assert any("kill switch released; resuming" in m for m in msgs)
     actions = [json.loads(x)["data"].get("action") for x in orch.gw.audit.path.read_text().splitlines()]
@@ -314,16 +336,20 @@ def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
     assert orch.run() == "stopped"
     assert watching == ["MONITORING"]  # still monitoring after the last deploy
 
-    first = FIRST_DEPLOY
-    assert sorted(status["v1.0.0"]) == first and set(status["v1.0.0"].values()) == {"Open"}
+    first = FIRST_DEPLOY  # one key per invariant: INV-08's two tickets share theirs
+    # open on the vulnerable build: high and critical wait for review, the rest are ticketed (was {"Open"})
+    assert sorted(status["v1.0.0"]) == first
+    assert set(status["v1.0.0"].values()) == {"Needs Review", "Ticketed"}
     assert set(status["v1.1.0"].values()) == {"Resolved"}  # auto-closed by the fix
-    assert status["v1.2.0"][DOCS] == "Open"  # the new endpoint was caught on the deploy that added it
+    assert status["v1.2.0"][DOCS] in ("Needs Review", "Ticketed")  # caught on the deploy that added it
     assert status["v1.3.0"]["INV-01"] == "Reopened" and status["v1.3.0"][DOCS] == "Resolved"
     assert all(v == "Resolved" for k, v in status["v1.3.0"].items() if k != "INV-01")
     # regression sweeps: clean on the fixed build and on v1.2.0, only S08's check on v1.3.0
     assert orch.sweeps == {"v1.1.0": [], "v1.2.0": [], "v1.3.0": ["INV-01"]}
     inv01 = next(t for t in orch.tickets.all() if t["invariant_id"] == "INV-01")
-    assert [h["event"] for h in inv01["history"]] == ["opened", "resolved", "reopened"]
+    # was ["opened", "resolved", "reopened"]: INV-01 is critical, so it waited for review until the fix
+    assert [h["event"] for h in inv01["history"]] == ["new", "needs review", "retesting", "resolved",
+                                                      "reopened"]
 
     # the inventory diff names the new endpoint, and nothing changed on the other deploys
     graph = json.loads((orch.cfg.out_dir / "knowledge_graph.json").read_text())
@@ -350,6 +376,35 @@ def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
             <= m["first_finding_changed_endpoint"] < m["checks_done"])
     assert "first_finding_changed_endpoint" not in orch.rs.data["milestones"]["v1.1.0"]  # nothing new there
     assert orch.safety_summary()["out_of_scope_sent"] == 0 and orch.safety_summary()["audit_chain_ok"]
+    # Issue 9: the ticket's repro.sh rebuilds the prior state and reproduces S08 on the build that brought it
+    # back (v1.3.0, still deployed), with nothing but the test accounts' own logins filled in
+    _reproduce(orch, inv01)
+
+
+def _reproduce(orch, ticket):
+    import os
+    import shutil
+    import subprocess
+
+    from preflight.execution.repro import _var
+    from preflight.reporting.repro_script import placeholders
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not installed")
+    env, logins = {**os.environ, "BASE_URL": orch.cfg.base_url}, {}
+    for name in placeholders(ticket["repro"]):
+        actor = next(a for a in orch.cfg.accounts if name.endswith(("_" + _var(a.name), "_" + _var(a.email))))
+        if actor.name not in logins:  # the developer's own login, outside the agent and its gateway
+            logins[actor.name] = httpx.post(f"{orch.cfg.base_url}/api/v1/auth/login", timeout=10,
+                                            json={"email": actor.email, "password": actor.password}).json()
+        key = "token" if name.startswith("TOKEN_") else "csrf_token"
+        assert key == "token" or "CSRF" in name, f"unexpected placeholder {name}"
+        env[name] = logins[actor.name][key]
+    script = orch.cfg.out_dir / "tickets" / ticket["repro_sh"]
+    assert subprocess.run([bash, "-n", str(script)]).returncode == 0
+    res = subprocess.run([bash, str(script)], env=env, capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0 and "reproduced" in res.stdout, res.stdout + res.stderr
 
 
 def _audit(orch, event):
@@ -369,7 +424,7 @@ def test_a_restart_carries_on_without_redoing_or_reasking(rig):
     stop_after(orch, 1)
     assert orch.run() == "stopped"
     before = {t["id"]: len(t["history"]) for t in orch.tickets.all()}
-    assert len(before) == len(FIRST_DEPLOY) and len(_audit(orch, "rulebook")) == 1
+    assert len(before) == len(FIRST_TICKETS) and len(_audit(orch, "rulebook")) == 1
 
     again = _restarted(orch)
     assert again.cycles == 1 and again.processed == orch.processed and again.checks == orch.checks
@@ -391,8 +446,8 @@ def test_a_restart_carries_on_without_redoing_or_reasking(rig):
     assert [b["new"] for b in book] == [book[0]["new"], 0] and book[1]["carried"] == book[0]["new"]
     tickets = again.tickets.all()
     assert {t["id"] for t in tickets} == set(before)
-    assert all(t["status"] == "Resolved" and [h["event"] for h in t["history"]] == ["opened", "resolved"]
-               for t in tickets)
+    assert all(t["status"] == "Resolved" and [h["event"] for h in t["history"]] == resolved_by_retest(t)
+               for t in tickets)  # was ["opened", "resolved"]: nothing was filed or retested twice
     assert again.sweeps == {"v1.1.0": []} and set(again.rs.data["milestones"]) == {"v1.0.0", "v1.1.0"}
     assert again.events.stats() == {"duplicates": 0, "processed": 2}
 
@@ -410,7 +465,7 @@ def test_a_deploy_interrupted_by_a_crash_is_redone_after_the_restart(rig, monkey
         orch.run()
     assert not orch.checkpoint.exists() and orch.events.stats() == {"duplicates": 0, "processing": 1}
     first = {t["id"] for t in orch.tickets.all()}
-    assert len(first) == len(FIRST_DEPLOY)
+    assert len(first) == len(FIRST_TICKETS)
 
     again = _restarted(orch)
     assert again.processed is None and again.cycles == 0
@@ -418,7 +473,8 @@ def test_a_deploy_interrupted_by_a_crash_is_redone_after_the_restart(rig, monkey
     assert again.run() == "stopped"
     tickets = again.tickets.all()
     assert {t["id"] for t in tickets} == first  # found again, not filed twice
-    assert all(t["status"] == "Open" and t["history"][0]["event"] == "opened" for t in tickets)
+    assert all(t["status"] in ("Needs Review", "Ticketed") and t["history"][0]["event"] == "new"
+               and t["history"][-1]["event"] == "seen again" for t in tickets)  # was "Open" and "opened"
     assert again.events.stats() == {"duplicates": 1, "processed": 1}  # the redone cycle's poll event
     assert again.checkpoint.exists() and again.processed.version == "v1.0.0"
 
@@ -533,7 +589,7 @@ def test_signals_without_a_new_version_banner_host_errors_and_a_route_only_traff
     assert (last["added"], last["removed"], last["changed"], last["rollback"]) == (
         ["endpoint:GET /api/v1/bookings/{booking_id}/documents"], [], [], False)
     docs = next(t for t in orch.tickets.all() if t["invariant_id"] == DOCS)
-    assert docs["status"] == "Open" and docs["opened_on_version"] == "v1.0.0"  # S29 caught from traffic
+    assert docs["status"] in ("Needs Review", "Ticketed") and docs["opened_on_version"] == "v1.0.0"  # S29
     # only the new route was checked as new; nothing else ran again as new
     i = max(n for n, m in enumerate(msgs()) if m.startswith("access log: new route"))
     new_checks = [m for m in msgs()[i:] if m.startswith("INV-") and "normal flow" in m]

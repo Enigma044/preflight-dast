@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Microsoft Teams connector MessageCard",
+  "type": "object",
+  "required": ["@type", "@context", "summary", "title", "sections"],
+  "properties": {
+    "@type": {"const": "MessageCard"},
+    "@context": {"const": "http://schema.org/extensions"},
+    "summary": {"type": "string", "minLength": 1},
+    "themeColor": {"type": "string", "pattern": "^[0-9A-Fa-f]{6}$"},
+    "title": {"type": "string", "minLength": 1},
+    "text": {"type": "string"},
+    "sections": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "activityTitle": {"type": "string"},
+          "text": {"type": "string"},
+          "facts": {"type": "array", "items": {"type": "object", "required": ["name", "value"],
+                                                "properties": {"name": {"type": "string"}, "value": {"type": "string"}}}}
+        }
+      }
+    }
+  }
+}

@@ -46,6 +46,7 @@ class Config:
     gateway_routes: Path | None = None  # gateway / load-balancer route config
     host_history: Path | None = None  # DNS and certificate history snapshots
     archive: Path | None = None  # public-archive capture list, exported offline
+    past_findings: Path | None = None  # earlier findings (synthetic): a repeat is a regression or known
 
 
 class _Strict(BaseModel):
@@ -68,6 +69,7 @@ class _Inputs(_Strict):
     gateway_routes: str | None = None
     host_history: str | None = None
     archive: str | None = None
+    past_findings: str | None = None
 
 
 class _Account(_Strict):  # no email or password here: they come from the vault
@@ -131,5 +133,6 @@ def load_config(path: Path | str) -> Config:
         service_inventory=rel(f.inputs.service_inventory) if f.inputs.service_inventory else None,
         error_log=rel(f.inputs.error_log) if f.inputs.error_log else None,
         **{k: rel(v) for k, v in f.inputs.model_dump().items()
-           if k in ("log_export", "documented_spec", "gateway_routes", "host_history", "archive") and v},
+           if k in ("log_export", "documented_spec", "gateway_routes", "host_history", "archive",
+                    "past_findings") and v},
     )
