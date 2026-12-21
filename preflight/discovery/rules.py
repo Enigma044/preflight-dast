@@ -24,6 +24,10 @@ from .invariant_schema import CATALOGUE, InvariantCandidate, base_id, instance_i
 from .invariants import validate_candidate
 
 RULE_CONFIDENCE = 0.8
+# Kinds proposed only for endpoints released after the first deploy seen (never on the first deploy, where
+# every endpoint is new). They stay proposed on later deploys, so a release that drops the login check of
+# such an endpoint is caught by the sweep. The anonymous call is issue 5's new-endpoint test.
+NEW_ENDPOINTS_ONLY = frozenset({"anonymous_access"})
 
 
 @dataclass
@@ -37,6 +41,7 @@ def propose_from_graph(graph: KnowledgeGraph, amap: dict[str, Any],
     known = {(e["method"], e["path"]) for e in amap["endpoints"]}
     covered = {(base_id(c.id), c.method, c.endpoint) for c in taken}
     out = RuleProposal()
+    first = graph.deployments[0]["version"] if graph.deployments else None
     for inv, (kind, statement) in sorted(CATALOGUE.items()):
         spec = check_for(kind)
         for dst, attrs in graph.out(f"invariant:{inv}", "applies_to"):
@@ -45,6 +50,8 @@ def propose_from_graph(graph: KnowledgeGraph, amap: dict[str, Any],
             if ("rule" not in attrs.get("basis", []) or (method, path) not in known
                     or node.get("agent_forbidden") or (inv, method, path) in covered):
                 continue
+            if kind in NEW_ENDPOINTS_ONLY and node.get("first_seen") in (None, first):
+                continue  # the new-endpoint test: only endpoints released after the first deploy
             where = {"invariant": inv, "method": str(method), "endpoint": str(path)}
             if method not in spec.methods:
                 out.skipped.append({**where, "reason": f"{spec.id} cannot drive a {method} request"})

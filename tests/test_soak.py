@@ -21,10 +21,10 @@ import pytest
 from preflight.discovery.rulebook import Rulebook
 from preflight.safety.approval import ApprovalQueue
 from preflight.safety.audit import AuditLog
-from tests.test_orchestrator_e2e import rig  # noqa: F401 - the same live rig as the end-to-end test
+from tests.test_orchestrator_e2e import FIRST_DEPLOY, rig  # noqa: F401 - the same live rig as the e2e test
 
 RUNS = int(os.environ.get("SOAK_RUNS", "10"))  # two cycles each
-FINDINGS = ["INV-01", "INV-02", "INV-02@GET /api/v1/invoices/{invoice_id}", "INV-03", "INV-05", "INV-08"]
+FINDINGS = FIRST_DEPLOY  # every finding the vulnerable build gives on this rig, kept in one place
 
 
 def _rss_mb() -> float:

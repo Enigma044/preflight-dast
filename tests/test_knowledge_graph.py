@@ -96,6 +96,51 @@ def test_rules_turn_the_new_kinds_into_instances(evidence, graph):
         assert "related_endpoints" in skipped[("INV-06", key.split(" ")[1])]
 
 
+def test_rules_put_the_issue7_checks_on_their_endpoints(evidence, graph):
+    """knowledge.yaml alone places the identity, injection, server-side and hygiene checks; the anonymous-call
+    check is never proposed on the first deploy, where every endpoint is new."""
+    from preflight.discovery.rules import propose_from_graph
+
+    got = {c.id for c in propose_from_graph(graph, evidence.amap.to_dict(), []).accepted}
+    for inst in ("INV-09@POST /api/v1/auth/password-reset/confirm",
+                 "INV-10@PATCH /api/v1/agency/profile/email",
+                 "INV-11@POST /api/v1/auth/logout", "INV-11@POST /api/v1/me/password",
+                 "INV-11@POST /api/v1/auth/password-reset/confirm", "INV-12@GET /api/v1/search",
+                 "INV-13@POST /api/v1/suppliers/test-connection", "INV-14@POST /webhooks/supplier",
+                 "INV-15@POST /api/v1/customers/{customer_id}/documents",
+                 "INV-16@GET /api/v1/invoices/{invoice_id}", "INV-26@POST /api/v1/auth/login",
+                 "INV-27@POST /api/v1/auth/step-up", "INV-28@POST /api/v1/auth/password-reset/request",
+                 "INV-29@POST /api/v1/auth/password-reset/request",
+                 "INV-30@PATCH /api/v1/agency/profile/email",
+                 "INV-31@POST /api/v1/auth/login", "INV-33@GET /api/v1/auth/continue",
+                 "INV-34@GET /api/v1/partner/bookings", "INV-35@POST /api/v1/agency/templates/preview"):
+        assert inst in got, inst
+    assert not [i for i in got if i.startswith("INV-32@")]
+    assert not [i for i in got if i.startswith("INV-15@") and "/bookings/" in i]  # a GET documents read
+
+
+def test_the_anonymous_call_is_proposed_for_endpoints_released_after_the_first_deploy(evidence, tmp_path):
+    """v2 adds an endpoint: it gets the anonymous-call check, and keeps it on v3 where nothing is new, so a
+    later release that drops its login check is still swept. Endpoints of the first deploy never get it."""
+    from preflight.discovery.rules import propose_from_graph
+
+    policy = load_policy()
+    v1 = merge(None, build_graph(evidence, policy), "v1.0.0", "b1", "t1")
+    dump = tmp_path / "routes.json"
+    dump.write_text(json.dumps({"version": "v2.0.0", "routes": [
+        {"method": r.method, "path": r.template, "name": r.name} for r in evidence.routes]
+        + [{"method": "GET", "path": "/api/v1/agency/notices", "name": "agency_notices"}]}))
+    _, routes = load_router_dump(dump)
+    ev2 = Evidence(evidence.amap, evidence.labels, evidence.steps, evidence.accounts, routes=routes)
+    amap = evidence.amap.to_dict()
+    amap["endpoints"].append({"method": "GET", "path": "/api/v1/agency/notices"})
+    v2 = merge(v1, build_graph(ev2, policy), "v2.0.0", "b2", "t2")
+    v3 = merge(v2, build_graph(ev2, policy), "v3.0.0", "b3", "t3")
+    for g in (v2, v3):
+        anon = sorted(c.id for c in propose_from_graph(g, amap, []).accepted if c.id.startswith("INV-32@"))
+        assert anon == ["INV-32@GET /api/v1/agency/notices"], anon
+
+
 def test_a_step_cannot_require_a_later_or_unknown_step(tmp_path):
     raw = yaml.safe_load(POLICY_PATH.read_text())
     steps = raw["workflows"]["booking_lifecycle"]["steps"]

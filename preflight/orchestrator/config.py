@@ -6,14 +6,14 @@ password come from ``preflight.safety.vault`` (environment variables or the git-
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from preflight.execution.oracle import Account
-from preflight.safety.vault import VaultError, load_credentials
+from preflight.safety.vault import Persona, VaultError, load_credentials, load_personas
 
 
 class ConfigError(ValueError):
@@ -30,6 +30,7 @@ class Config:
     accounts: list[Account]
     out_dir: Path
     recordings_dir: Path
+    personas: list[Persona] = field(default_factory=list)  # identity-test accounts (credentials file only)
     approval_wait_s: float = 300.0
     confirm_wait_s: float = 300.0
     poll_s: float = 1.0
@@ -102,6 +103,7 @@ def load_config(path: Path | str) -> Config:
     try:
         creds = load_credentials([a.name for a in f.accounts],
                                  rel(f.credentials_file) if f.credentials_file else None)
+        personas = load_personas(rel(f.credentials_file) if f.credentials_file else None)
     except VaultError as exc:
         raise ConfigError(f"{p}: accounts: {exc}") from None
 
@@ -109,7 +111,7 @@ def load_config(path: Path | str) -> Config:
         root=root, base_url=f.target.base_url, har=rel(f.inputs.har),
         logs_30d=rel(f.inputs.logs_30d), logs_90d=rel(f.inputs.logs_90d),
         accounts=[Account(a.name, a.tenant, a.role, creds[a.name].email, creds[a.name].password)
-                  for a in f.accounts], out_dir=rel(f.out_dir),
+                  for a in f.accounts], out_dir=rel(f.out_dir), personas=personas,
         recordings_dir=rel(f.recordings_dir),
         approval_wait_s=f.approval_wait_seconds, confirm_wait_s=f.confirm_wait_seconds,
         poll_s=f.poll_seconds, monitor_timeout_s=f.monitor_timeout_seconds,

@@ -82,6 +82,28 @@ A decision needs a person's name. Empty names, bare roles (`operator`, `admin`) 
 (`agent*`, `bot*`, `auto*`, `claude`, `ai-*`, ...) are rejected. The name goes into the audit chain when
 the approval is used.
 
+## Harness paths and test personas
+
+A path that starts with `/_` belongs to the test harness, not the application. `scope.yaml` lists the ones the
+agent may read in `read_only_paths` (today only `/_mail/messages`, the synthetic mailbox the identity
+checks read reset and confirmation mails from). Any other `/_` path, or a listed one with a method other
+than GET or HEAD, is refused before a connection.
+
+Identity checks (INV-09 to INV-11, INV-26 to INV-30) use disposable personas from `test_accounts.yaml`
+(`personas:`), never the accounts the journeys use. Every persona password and mailbox key is learned by
+the redactor when it is loaded, and so is every temporary password a check sets. A check gives back what it
+changed (e-mail and password) before it ends; a persona that cannot be restored is set aside for the rest
+of the run. The lockout check uses its own share of personas and sends at most lockout + 1 logins; the
+rate-limit check sends a burst of 5, inside the gateway's own rate cap.
+
+## External scanners (ZAP, Nuclei, sqlmap)
+
+The brief suggests wrapping such tools "where useful". We do not run them inside the agent. Each opens its
+own connections, so its traffic would bypass the single-egress gateway: no scope check, no reserved-action
+approval, no rate limit, no audit entry and no kill switch. The checks that cover their ground here
+(SQL injection, SSRF, open redirect, template injection) send a few fixed requests through the gateway
+instead. ZAP is run separately, against the same synthetic target, only as a comparison for the report.
+
 ## Known limits
 
 - The approval file is plain JSON on disk. The no-auto-approve guarantee is the static test plus

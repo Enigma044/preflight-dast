@@ -19,6 +19,7 @@ import re
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -323,8 +324,11 @@ class PlanApprovals:
         self._clock, self._audit = wall_clock, audit
 
     # -- agent-side (request / read / use / close) ----------------------------------------------
-    def request(self, binding: dict[str, Any], actor: str) -> dict:
-        """File a pending plan approval, or return the live one with exactly this binding."""
+    def request(self, binding: dict[str, Any], actor: str,
+                on_new: Callable[[dict], None] | None = None) -> dict:
+        """File a pending plan approval, or return the live one with exactly this binding. ``on_new`` runs
+        for a new record under the file lock, before the record is saved: nobody can decide on it until it
+        has returned (the gateway puts the request on the audit chain there)."""
         if set(binding) != _BINDING_KEYS:
             raise ValueError(f"a plan binding has exactly {sorted(_BINDING_KEYS)}")
         digest = binding_digest(binding)
@@ -339,6 +343,8 @@ class PlanApprovals:
                    "binding": binding, "binding_sha256": digest, "requested_by": actor, "created": now,
                    "expires": now + self._ttl(binding), "decided_by": None, "decided": None, "reason": "",
                    "used": 0}
+            if on_new is not None:
+                on_new(dict(rec))
             items[rec["id"]] = rec
             self._save(items)
             return dict(rec)

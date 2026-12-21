@@ -22,6 +22,7 @@ from .checks import ROLE_RANK
 from .client import Inconclusive
 from .oracle import Account, CheckContext
 from .registry import CheckSpec, check_for
+from .surface_checks import WEBHOOK_ACTOR
 
 
 def _names(accounts: list[Account], keep) -> set[str]:
@@ -49,6 +50,8 @@ def _target_personas(ctx: CheckContext, plan: CheckPlan, session: str | None) ->
         if low is None:
             return set()
         return {low.name} | _names(accts, lambda a: a.role == ranked[-1] and a.tenant == low.tenant)
+    if plan.check == "unsigned_webhook":  # the forged callback carries no session
+        return {WEBHOOK_ACTOR}
     out = {session} if session else set()
     if plan.check == "ownership_modify":  # the variation: an agent of another agency sends the same change
         owner = next((a for a in accts if a.email == session), None)

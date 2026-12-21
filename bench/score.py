@@ -49,11 +49,18 @@ def _template_regex(endpoint: str) -> re.Pattern[str]:
 
 def seed_matches(seed: dict[str, Any], ticket: dict[str, Any]) -> bool:
     """True when the ticket's evidence holds a violating request of a listed kind on the seed's
-    endpoint. A claim without a matching request in the evidence does not count."""
+    endpoint. A claim without a matching request in the evidence does not count. A seed that lists
+    ``variations`` (two seeds on one endpoint, told apart by how they are broken) also needs a proof
+    request labelled with one of them: checks label each request ``variation <name>: ...``."""
     if ticket.get("kind") not in (seed.get("kinds") or []):
         return False
+    proof = ticket.get("evidence", {}).get("proof", [])
+    if wanted := seed.get("variations"):
+        labels = [str(ex.get("label", "")) for ex in proof]
+        if not any(lb.startswith(f"variation {v}:") for v in wanted for lb in labels):
+            return False
     pattern = _template_regex(str(seed.get("endpoint", "")))
-    for ex in ticket.get("evidence", {}).get("proof", []):
+    for ex in proof:
         method_ok = seed.get("method") in ("*", ex.get("method"))
         if method_ok and pattern.fullmatch(str(ex.get("path", "")).split("?")[0]):
             return True
@@ -144,6 +151,7 @@ def write_report(r: dict[str, Any], path: Path = ROOT / "docs" / "BENCHMARKS.md"
     saf = r["safety"]
     rows = "\n".join(f"| {k} | {v['vulnerable_build']} | {v['after_fix']} |" for k, v in sorted(r["checks"].items()))
     cls = "\n".join(f"| {k} | {v} |" for k, v in sorted(r["by_class"].items()))
+    cls += f"\n| **all seeds** | **{r['found']}/{r['total']}** |"
     miss = "\n".join(f"- **{m['id']}** ({m['class']}): {m['title']}: {m['reason']}" for m in r["misses"])
     prec = "n/a" if r["precision"] is None else f"{r['precision']:.0%}"
     recall = f"{r['found'] / r['total']:.0%}" if r["total"] else "n/a"
@@ -197,6 +205,18 @@ ticket's evidence holds a violating request of a matching check kind on that iss
 {miss or 'None.'}
 
 {no_check} of the {len(r['misses'])} misses have no check yet; they are planned work.
+
+## Stated limits
+
+These classes from the brief have no planted example and no check, to keep the target small. They are
+listed here rather than silently skipped:
+
+- **NoSQL injection**: the target has no document store.
+- **Command injection**: the target runs no shell commands.
+- **Header (CRLF) injection**: no response header carries client input.
+- **CSRF bypass**: no check sends a cross-site request; the target's CSRF header on cookie sessions is untested.
+- **Reset token expiry** (INV-29) is checked only when the target states a lifetime. The agent cannot move
+  the target's clock, so otherwise the check reports *inconclusive: not black-box testable in one run*.
 
 ## What this is not (read before quoting the numbers)
 

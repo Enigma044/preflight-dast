@@ -16,6 +16,7 @@ from preflight.recon.api_map import path_params
 
 from .client import ApiClient, Exchange, Inconclusive
 from .flow import Flow, Request
+from .personas import PersonaPool
 
 
 @dataclass
@@ -59,6 +60,7 @@ class CheckContext:
     amap: dict[str, Any]
     login_path: str = "/api/v1/auth/login"
     version: str = ""  # the deploy under test: part of every plan approval's id
+    personas: PersonaPool = field(default_factory=PersonaPool)  # identity-test accounts, one pool per run
     _logins: dict[str, Login] = field(default_factory=dict)
     _issued: dict[str, str] = field(default_factory=dict)  # every token this context got -> account name
     _valid_401: set[tuple[str, str, str]] = field(default_factory=set)  # (account, method, path)

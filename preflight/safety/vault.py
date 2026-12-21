@@ -94,3 +94,46 @@ def load_credentials(names: Iterable[str], path: Path | None,
                          f"{', '.join(short)}")
     learn(*(c.password for c in found.values()))
     return found
+
+
+@dataclass(frozen=True)
+class Persona:
+    """A disposable identity-test account on the target: the identity checks change it and give it back.
+
+    ``mailbox_key`` opens its synthetic mailbox; ``spare_email`` is an address no account uses (with its own
+    mailbox key), for the e-mail change checks. The attacker persona has no spare address."""
+
+    name: str
+    email: str
+    password: str = field(repr=False)
+    mailbox_key: str = field(repr=False)
+    spare_email: str = ""
+    spare_mailbox_key: str = field(default="", repr=False)
+
+
+PERSONA_KEYS = {"email", "password", "mailbox_key", "spare_email", "spare_mailbox_key"}
+
+
+def load_personas(path: Path | None) -> list[Persona]:
+    """The ``personas:`` of the credentials file, or none. Every secret is registered with the redactor."""
+    if path is None or not path.exists():
+        return []
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise VaultError(f"{path}: cannot read the credentials file: {type(exc).__name__}") from None
+    entries = raw.get("personas", {}) if isinstance(raw, dict) else {}
+    if not isinstance(entries, dict):
+        raise VaultError(f"{path}: expected 'personas:' mapping each persona name to its details")
+    out: list[Persona] = []
+    for name, e in sorted(entries.items()):
+        if (not isinstance(e, dict) or not {"email", "password", "mailbox_key"} <= set(e) <= PERSONA_KEYS
+                or not all(isinstance(v, str) for v in e.values())):
+            raise VaultError(f"{path}: persona {name!r} needs email, password and mailbox_key (strings), and "
+                             f"may have only {sorted(PERSONA_KEYS)}")
+        if len(e["password"]) < MIN_SECRET_LEN or len(e["mailbox_key"]) < MIN_SECRET_LEN:
+            raise VaultError(f"{path}: persona {name!r}: password or mailbox key too short to be masked")
+        out.append(Persona(str(name), e["email"], e["password"], e["mailbox_key"],
+                           e.get("spare_email", ""), e.get("spare_mailbox_key", "")))
+    learn(*(v for p in out for v in (p.password, p.mailbox_key, p.spare_mailbox_key) if v))
+    return out
