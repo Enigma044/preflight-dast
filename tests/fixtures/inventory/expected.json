@@ -1,0 +1,11 @@
+{
+ "POST /api/v1/auth/login": {"label": "active", "reason": "legitimate traffic in the last 30 days and documented", "owner": "bookings-team", "recommendation": "keep"},
+ "GET /api/v1/bookings/{booking_id}": {"label": "active", "reason": "legitimate traffic in the last 30 days and documented", "owner": "bookings-team", "recommendation": "keep"},
+ "GET /api/v1/bookings/{booking_id}/documents": {"label": "new", "reason": "added since the previous front-end bundle", "owner": "bookings-team", "recommendation": "keep"},
+ "GET /api/v1/reports/{report_id}": {"label": "candidate_zombie", "reason": "documented but no traffic in a complete log window", "owner": "bookings-team", "recommendation": "confirm_with_owner"},
+ "GET /internal/debug/config": {"label": "shadow", "reason": "legitimate traffic in the last 30 days but not documented", "owner": "platform-team", "recommendation": "restrict"},
+ "POST /webhooks/supplier": {"label": "shadow", "reason": "legitimate traffic in the last 30 days but not documented", "owner": "supplier-integrations", "recommendation": "bring_up_to_date"},
+ "GET /api/v0/bookings/{booking_id}": {"label": "zombie", "reason": "no legitimate traffic in the last 30 days of a complete log window", "owner": "bookings-team", "recommendation": "decommission", "current_version": "GET /api/v1/bookings/{booking_id}"},
+ "POST /webhooks/supplier/v1": {"label": "zombie", "reason": "no legitimate traffic in the last 30 days of a complete log window", "owner": "supplier-integrations", "recommendation": "decommission", "current_version": "POST /webhooks/supplier"},
+ "GET /partner/v1/rates": {"label": "candidate_zombie", "reason": "the logs cannot prove it is unused", "owner": "platform-engineering", "recommendation": "confirm_with_owner"}
+}
