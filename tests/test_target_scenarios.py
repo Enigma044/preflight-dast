@@ -1,10 +1,13 @@
 """Event scenarios on the synthetic target: a release adds an endpoint (with its own planted bug)."""
 
+from pathlib import Path
+
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from target import bugs, gen_data
-from target.app import app
+from target.app import RACE_WINDOW_S, app
 from target.store import DEPLOY_TOKEN
 from tests.test_target_bugs import H, new_booking, paid_booking
 
@@ -149,3 +152,11 @@ def test_s33_is_a_race_only_where_planted(client):
     assert s33(client) is False
     deploy(client, "fixed")
     assert s33(client) is False
+
+
+def test_the_race_window_is_shorter_than_the_gap_the_rate_limit_leaves():
+    """Copies sent without waiting for the rate limiter leave 1/rps apart. The window must be shorter, or the
+    race would be found even without that wait and the test at the real rate limit could not catch it."""
+    limits = yaml.safe_load((Path(__file__).parents[1] / "preflight/safety/limits.yaml").read_text())
+    rps = limits["rate_limit"]["requests_per_second"]
+    assert 0.05 < RACE_WINDOW_S < 1 / rps

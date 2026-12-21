@@ -116,6 +116,11 @@ class PayoutIn(BaseModel):
 
 
 COUPONS = {"WELCOME10": 10.0}  # code -> percent off; one coupon per booking
+# S33: how long the refund handler waits on the payment provider between its checks and its write. Two
+# copies of a refund that arrive within this window are both paid. 50 ms was too short on slow shared CI
+# machines, where the copies sometimes arrived further apart. It stays below 0.2 s, the gap between
+# copies at the demo's 5 requests a second, so the race check still needs its wait for the rate limiter.
+RACE_WINDOW_S = 0.15
 
 
 class UserPatch(BaseModel):
@@ -418,7 +423,7 @@ async def refund(bid: str, body: RefundIn, user: User = Depends(current_user)):
             and b["refunded_total"] + body.amount > b["amount_paid"]):
         fail(400, "refunds would exceed amount paid")
     if vulnerable("S33"):  # S33: a call to the payment provider between the checks and the write, so two
-        await asyncio.sleep(0.05)  # identical refunds sent together both pass the checks above
+        await asyncio.sleep(RACE_WINDOW_S)  # identical refunds sent together both pass the checks above
     b["refunded_total"] = round(b["refunded_total"] + body.amount, 2)
     rid = f"RF-{world.next('refund'):04d}"
     world.refunds.append(dict(id=rid, booking_id=bid, amount=body.amount, by=user.id))
