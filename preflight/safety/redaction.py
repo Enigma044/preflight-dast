@@ -80,6 +80,7 @@ _SHAPES = re.compile(
 
 _lock = threading.Lock()
 _known: set[str] = set()
+_generation = 0  # goes up whenever a value is learned or forgotten
 # Matching every learned value one by one costs more with each login (about 118 values per deploy
 # cycle), and redact_json runs it for every key. So older values are matched by one compiled trie
 # regex; values learned since it was built wait in _recent and are searched one by one until there are
@@ -96,6 +97,7 @@ def _percent_encoded(value: str) -> str:
 
 def learn(*values: Any) -> None:
     """Remember credentials so their exact value is masked from now on."""
+    global _generation
     with _lock:
         for v in values:
             if isinstance(v, str) and len(v) >= MIN_SECRET_LEN and v != REDACTED:
@@ -103,6 +105,7 @@ def learn(*values: Any) -> None:
                     if form not in _known:
                         _known.add(form)
                         _recent.append(form)
+                        _generation += 1
 
 
 def learn_json(obj: Any) -> None:
@@ -120,11 +123,12 @@ def learn_json(obj: Any) -> None:
 
 def forget_all() -> None:
     """Clear learned values (tests only)."""
-    global _compiled
+    global _compiled, _generation
     with _lock:
         _known.clear()
         _recent.clear()
         _compiled = None
+        _generation += 1
 
 
 def _trie_regex(values: list[str]) -> re.Pattern[str]:
@@ -246,24 +250,86 @@ def _redact_value(key: str, value: Any) -> Any:
     return redact_json(value)
 
 
+class Redacted(str):
+    """Text this module produced. ``redact_json`` (and so ``AuditLog.append``) passes it through instead
+    of scanning it again, but only while no value has been learned since it was made: a secret learned
+    later is still masked in it."""
+
+    generation: int
+
+    @classmethod
+    def made(cls, text: str) -> Redacted:
+        out = cls(text)
+        out.generation = _generation
+        return out
+
+    def is_current(self) -> bool:
+        return getattr(self, "generation", None) == _generation
+
+
 def redact_json(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {_mask_known(str(k)): _redact_value(str(k), v) for k, v in obj.items()}
     if isinstance(obj, list | tuple):
         return [redact_json(v) for v in obj]
+    if isinstance(obj, Redacted) and obj.is_current():
+        return obj
     if isinstance(obj, str):
         return scrub(obj)
     return obj
 
 
+def _json_len(value: Any) -> int:
+    return len(json.dumps(value, separators=(",", ":")))
+
+
+def _redact_head(obj: Any, budget: int) -> tuple[Any, int, bool]:
+    """``redact_json`` of ``obj``, stopping once its JSON form passes ``budget`` characters. Returns the
+    redacted value (all of it, or a prefix of every list and object on the way), about how long its JSON
+    form is, and whether it is all of ``obj``. A log entry keeps only a prefix of a body, so the rest is
+    never redacted only to be cut off. Strings are always redacted whole: cutting one first could leave
+    half of a secret that is then no longer recognised."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        size, last = 1, len(obj) - 1
+        for i, (k, v) in enumerate(obj.items()):
+            key, kind = _mask_known(str(k)), _kind(str(k))
+            if kind == _PLAIN:
+                value, vsize, whole = _redact_head(v, budget - size)
+            else:
+                value = _redact_value(str(k), v)
+                vsize, whole = _json_len(value), True
+            out[key] = value
+            size += _json_len(key) + vsize + 2  # colon, then a comma or the closing brace
+            if not whole or (size > budget and i < last):
+                return out, size, False
+        return out, max(size, 2), True
+    if isinstance(obj, list | tuple):
+        items: list[Any] = []
+        size, last = 1, len(obj) - 1
+        for i, v in enumerate(obj):
+            value, vsize, whole = _redact_head(v, budget - size)
+            items.append(value)
+            size += vsize + 1
+            if not whole or (size > budget and i < last):
+                return items, size, False
+        return items, max(size, 2), True
+    value = redact_json(obj)
+    return value, _json_len(value), True
+
+
 def redact_text(text: str, limit: int = 1000) -> str:
-    """Redact a body (JSON, form or plain text, or a decoded JSON value), then truncate for the log."""
+    """Redact a body (JSON, form or plain text, or a decoded JSON value), then truncate for the log. Only
+    about the first ``limit`` characters of a JSON body are redacted; the rest is cut off unread."""
     try:
         value = json.loads(text) if isinstance(text, str | bytes | bytearray) else text
-        out = json.dumps(redact_json(value), separators=(",", ":"))
+        head, _, whole = _redact_head(value, limit)
+        out = json.dumps(head, separators=(",", ":"))
     except (ValueError, RecursionError, TypeError):
-        out = scrub(str(text))
-    return out if len(out) <= limit else out[:limit] + f"...[+{len(out) - limit} chars]"
+        out, whole = scrub(str(text)), True
+    if not whole:
+        return Redacted.made(out[:limit] + "...[truncated]")
+    return Redacted.made(out if len(out) <= limit else out[:limit] + f"...[+{len(out) - limit} chars]")
 
 
 def redact_url(url: str) -> str:

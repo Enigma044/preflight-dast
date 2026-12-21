@@ -141,3 +141,89 @@ def test_current_versions_agrees_with_current_version_for_every_key():
     assert got == {k: current_version(k, keys) for k in keys}
     assert got["POST /webhooks/supplier/v1"] == "POST /webhooks/supplier"
     assert any(v for v in got.values()) and any(re.search(r"/v\d", k) and v is None for k, v in got.items())
+
+
+# -- redaction ----------------------------------------------------------------------------------------
+def _counting_scrub(monkeypatch):
+    from preflight.safety import redaction
+
+    calls = []
+    real = redaction.scrub
+
+    def scrub(text):
+        calls.append(text)
+        return real(text)
+    monkeypatch.setattr(redaction, "scrub", scrub)
+    return calls
+
+
+def test_only_the_part_of_a_body_the_log_keeps_is_redacted(monkeypatch):
+    import json
+
+    from bench.micro import response_body
+    from preflight.safety import redaction
+
+    redaction.learn("tok_" + "a1" * 20)
+    body = response_body(100)  # about 28,000 characters, 1,000 of which are kept
+    full = json.dumps(redaction.redact_json(json.loads(body)), separators=(",", ":"))
+    calls = _counting_scrub(monkeypatch)
+    out = redaction.redact_text(body)
+    assert out == full[:1000] + "...[truncated]"  # the same first 1,000 characters as redacting it all
+    assert len(calls) < 60  # strings scanned: the first few items, not all 100 items' 700 strings
+    short = json.dumps({"passport": "Z1234567", "note": "ok"})
+    assert redaction.redact_text(short) == json.dumps(redaction.redact_json(json.loads(short)),
+                                                     separators=(",", ":"))
+
+
+def test_a_cut_body_keeps_every_rule_on_the_part_that_is_kept():
+    import json
+
+    from preflight.safety import redaction
+
+    secret = "tok_" + "b2" * 20
+    redaction.learn(secret)
+    items = [{"passport": f"P{i:07d}", "token": "x" * 10, "note": f"see {secret}",
+              "card": "4111 1111 1111 1111"} for i in range(200)]
+    for limit in (40, 300, 1000, 5000):
+        out = redaction.redact_text(json.dumps({"items": items}), limit)
+        assert out.endswith("...[truncated]") and len(out) <= limit + len("...[truncated]")
+        assert "P000" not in out and secret not in out and "x" * 10 not in out and "4111 1111" not in out
+
+
+def test_the_audit_log_does_not_scan_a_redacted_body_twice_unless_something_new_was_learned(tmp_path,
+                                                                                            monkeypatch):
+    from preflight.safety import redaction
+    from preflight.safety.audit import AuditLog
+
+    log = AuditLog(tmp_path / "audit.jsonl")
+    body = redaction.redact_text('{"note": "hello there, nothing secret"}')
+    calls = _counting_scrub(monkeypatch)
+    log.append("response", body=body, detail="free text the caller did not redact")
+    assert calls == ["free text the caller did not redact"]  # the body was not scanned again
+    late = "late-secret-value-0001"
+    stale = redaction.redact_text(f'{{"note": "{late}"}}')  # redacted before the value was known
+    redaction.learn(late)
+    rec = log.append("response", body=stale)
+    assert late not in rec["data"]["body"] and late not in log.path.read_text()
+
+
+def test_audit_entries_are_normalised_exactly_like_a_json_round_trip():
+    import enum
+    import json
+    from pathlib import Path
+
+    from preflight.safety.audit import _plain
+
+    class Colour(enum.StrEnum):
+        RED = "red"
+
+    class Level(enum.IntEnum):
+        HIGH = 3
+
+    data = {"a": (1, 2.5, None), 1: True, 2.5: "x", None: [Path("/tmp/x"), {"k": Colour.RED}],
+            False: Level.HIGH, "s": {1}, "nested": [[{"z": (Path("p"),)}]]}
+    assert _plain(data) == json.loads(json.dumps(data, default=str))
+    assert json.dumps(_plain(data)) == json.dumps(json.loads(json.dumps(data, default=str)))
+    with pytest.raises(TypeError):
+        _plain({(1, 2): "tuple keys are not JSON"})
+

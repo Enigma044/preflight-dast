@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from .files import locked, replace_file
-from .redaction import REDACTED, redact_headers, redact_json, redact_text, redact_url
+from .redaction import REDACTED, Redacted, redact_headers, redact_json, redact_text, redact_url
 
 __all__ = ["GENESIS", "REDACTED", "AuditLog", "ChainReader", "Head", "Verification", "redact_headers",
            "redact_json", "redact_text", "redact_url"]
@@ -41,6 +41,32 @@ __all__ = ["GENESIS", "REDACTED", "AuditLog", "ChainReader", "Head", "Verificati
 GENESIS = "0" * 64
 _APPEND_FLAGS = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)  # O_BINARY: Windows
 Head = tuple[int, str]  # (seq, hash) of an entry
+
+
+def _plain(value: Any) -> Any:
+    """``value`` as plain JSON types, like ``json.loads(json.dumps(value, default=str))`` but without the
+    round trip, so a ``Redacted`` string stays marked and is not scanned a second time."""
+    if isinstance(value, Redacted):
+        return value
+    if isinstance(value, dict):
+        return {_plain_key(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_plain(v) for v in value]
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(value)
+    return str.__str__(value) if isinstance(value, str) else str(value)
+
+
+def _plain_key(key: Any) -> str:
+    if isinstance(key, str):
+        return str.__str__(key)
+    if key is None or isinstance(key, bool | int | float):
+        return json.dumps(key)  # what json.dumps makes of a key that is not a string
+    raise TypeError(f"keys must be str, int, float, bool or None, not {type(key).__name__}")
 
 
 def _digest(prev: str, seq: int, ts: float, event: str, data: dict[str, Any]) -> str:
@@ -173,8 +199,9 @@ class AuditLog:
         return 0, GENESIS
 
     def append(self, event: str, **data: Any) -> dict[str, Any]:
-        # normalise to plain JSON, then redact here too so no caller can forget to
-        data = redact_json(json.loads(json.dumps(data, default=str)))
+        # normalise to plain JSON, then redact here too so no caller can forget to (text the redactor
+        # already produced, such as a response body, is not scanned twice)
+        data = redact_json(_plain(data))
         with self._lock, locked(self._lock_path):
             size = self._file_size()
             if size != self._size:  # another process appended since this one last wrote
