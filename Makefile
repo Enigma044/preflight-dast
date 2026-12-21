@@ -31,11 +31,11 @@ demo-live:
 bench:
 	$(PY) -m bench.score
 
-# Speed: run the demo RUNS times, print median/min/max of every metric (out-perf/perf.json).
-# COMPARE=bench/baseline.json adds a before/after table.
+# Speed: run the demo RUNS times, print median/p95/min/max of every metric (out-perf/perf.json).
+# COMPARE=bench/baseline.json adds a before/after table. LOCK=<file> holds that lock around each run.
 RUNS ?= 3
 bench-perf:
-	$(PY) -m bench.perf --runs $(RUNS) $(if $(COMPARE),--compare $(COMPARE),)
+	$(PY) -m bench.perf --runs $(RUNS) $(if $(COMPARE),--compare $(COMPARE),) $(if $(LOCK),--lock $(LOCK),)
 
 # 20 deploy cycles in one process: RSS, gateway overhead and the audit chain (several minutes).
 soak:
