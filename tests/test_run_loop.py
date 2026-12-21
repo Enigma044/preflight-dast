@@ -53,7 +53,8 @@ def test_an_open_ticket_found_again_is_only_seen_again(tmp_path):
     store, p = TicketStore(tmp_path), plan("INV-01", "refund_bound", "POST", "/b/{id}/refunds")
     t = store.file(triage([_finding()])[0], p, "v1.0.0", 1.0)
     again = store.file(triage([_finding()])[0], p, "v1.0.1", 1.0)
-    assert again["status"] == "Open" and again["history"][-1]["event"] == "seen again"
+    # critical: still waiting for a named human's review (Issue 9; was "Open")
+    assert again["status"] == "Needs Review" and again["history"][-1]["event"] == "seen again"
     assert len(store.all()) == 1 and t["id"] == again["id"]
 
 

@@ -1,0 +1,18 @@
+# Earlier findings from a previous assessment of the synthetic app (synthetic, not TBO data). Preflight reads
+# them through inputs.past_findings: a finding with the same root cause, or the same kind on the same
+# endpoint, is marked as a regression (if it was fixed) or as already known, never as new.
+findings:
+  - id: PAST-2026-014
+    kind: refund_bound
+    method: POST
+    endpoint: /api/v1/bookings/{booking_id}/refunds
+    status: fixed
+    seen_on: v0.9.0
+    note: refunds above the amount paid were accepted; fixed in v0.9.1
+  - id: PAST-2026-031
+    kind: no_sensitive_exposure
+    method: GET
+    endpoint: /internal/debug/config
+    status: open
+    seen_on: v0.9.0
+    note: the debug route answered without a login; tracked, not yet fixed

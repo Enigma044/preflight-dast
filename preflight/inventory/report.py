@@ -178,7 +178,7 @@ def _differences(key: str, current: str, ctx: Context, probe_hits: dict[str, dic
     if missing := sorted(on_current - on_here):
         out.append(f"checks run on {current} but not on this version: {', '.join(missing)}")
     for c in ctx.checks:
-        if (c["method"], c["endpoint"]) == (km, kp) and c["status"] == "finding":
+        if (c["method"], c["endpoint"]) == (km, kp) and c["status"] == "confirmed":
             out.append(f"{c['id']} ({c['kind']}) found a violation on this version")
     return out
 

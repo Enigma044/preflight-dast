@@ -14,7 +14,8 @@ from preflight.safety.gateway import ApprovalRequired, Gateway, ScopeViolation
 ROOT = Path(__file__).resolve().parent.parent
 PKG = ROOT / "preflight"
 HUMAN_ONLY = {"approve", "deny", "human_release", "confirm_invariants", "confirm_low_confidence",
-              "reject_invariant", "_decide"}
+              "reject_invariant", "_decide", "review_finding", "accept_risk", "record_review",
+              "record_accepted_risk"}
 SHORTCUT = re.compile(r"auto[_-]?(approv|confirm|releas)|(skip|bypass|disable|no)[_-]?approval|"
                       r"approve[_-]?all|demo[_-]?operator", re.IGNORECASE)
 ALLOWED = {PKG / "safety" / "approval.py", PKG / "safety" / "killswitch.py",

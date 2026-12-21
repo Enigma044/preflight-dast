@@ -29,13 +29,13 @@ from preflight.llm import LLMClient, load_llm_config
 from preflight.planning.explain import explain
 from preflight.planning.planner import plan_checks
 from preflight.recon.har_parser import load_steps
-from preflight.reporting.retest import retest_ticket
+from preflight.reporting.retest import retest_tickets
 from preflight.reporting.tickets import TicketStore
 from preflight.safety.files import replace_file
 from preflight.safety.gateway import Gateway
 from preflight.safety.killswitch import KillSwitchEngaged
 from preflight.safety.summary import SafetyCounters
-from preflight.triage.triage import triage
+from preflight.triage.triage import load_past, triage
 
 from . import watcher
 from .config import Config
@@ -54,7 +54,7 @@ class Orchestrator:
         self.client = ApiClient(gateway, cfg.base_url, cfg.approval_wait_s, on_wait=self._on_wait,
                                 plan_approvals=cfg.plan_approvals)
         self.rulebook = Rulebook(cfg.out_dir / "rulebook.json")
-        self.tickets = TicketStore(cfg.out_dir)
+        self.tickets = TicketStore(cfg.out_dir, environment=cfg.base_url)
         self.knowledge = KnowledgeKeeper(cfg, self.client)
         self.inventory = InventoryKeeper(cfg, self.client)
         self.safety = SafetyCounters(gateway)
@@ -85,6 +85,8 @@ class Orchestrator:
         self.hot: list[str] = []  # endpoints with a 5xx spike since the last cycle: checked first
         self.known_hosts: set[str] | None = None  # hosts in the DNS/certificate fixture
         self._inv_mtime: float | None = None
+        self._services: Any = None  # the service inventory last read: names a finding's owning service
+        self.past = self._past_findings()
         self.checkpoint = cfg.out_dir / "orchestrator.json"
         self.checks: dict[str, Any] = {}
         self.milestones: dict[str, dict[str, float]] = {}  # version -> milestone -> wall-clock time
@@ -118,8 +120,9 @@ class Orchestrator:
             version=self.snapshot.version if self.snapshot else None,
             inventory=[vars(x) for x in self.recon.labels] if self.recon else [],
             checks=self.checks, safety=self.safety_summary(),
-            tickets=[{k: t[k] for k in ("id", "invariant_id", "title", "status", "severity", "owner",
-                                        "impact", "endpoint", "method", "seconds_deploy_to_proof")}
+            tickets=[{k: t.get(k) for k in ("id", "invariant_id", "title", "status", "severity", "owner",
+                                            "impact", "endpoint", "method", "seconds_deploy_to_proof",
+                                            "confidence", "review", "cause", "known")}
                      for t in tickets],
             scoreboard={"findings": len(tickets),
                         "resolved": sum(1 for t in tickets if t["status"] == "Resolved"),
@@ -474,12 +477,21 @@ class Orchestrator:
                 self._to("CHECKING", f"{inv} {plan.check}: normal flow + one controlled variation")
             self._mark("first_check")
             t0 = time.time()
-            verdict = verify(self.ctx, plan)
+            try:
+                verdict = verify(self.ctx, plan)
+            except KillSwitchEngaged as exc:  # shown as blocked until the cycle is redone after the release
+                blocked = {"status": "blocked_by_policy", "reason": f"kill switch: {exc}"[:300], "trials": 0,
+                           "seconds": round(time.time() - t0, 1), "version": version, "interrupted": True}
+                if inv in self.checks:
+                    self.checks[inv]["latest"] = blocked
+                else:
+                    self.checks[inv] = {"check": plan.check, "endpoint": plan.endpoint, **blocked}
+                raise
             result = {"status": verdict.status, "reason": verdict.reason, "trials": verdict.trials,
                       "seconds": round(time.time() - t0, 1), "version": version}
-            if inv in self.checks:
+            if inv in self.checks and not self.checks[inv].get("interrupted"):
                 self.checks[inv].update(after_fix=verdict.status, latest=result)
-            else:
+            else:  # first run, or the first run was cut short by the kill switch
                 self.checks[inv] = {"check": plan.check, "endpoint": plan.endpoint, **result}
             self.ran.add(_signature(plan))
             self.rs.set(waiting_approval=None)
@@ -491,8 +503,11 @@ class Orchestrator:
                 if (plan.method, plan.endpoint) in self._moved:
                     self._mark("first_finding_changed_endpoint")
                 self._to("REPORTING", f"{inv}: violated twice with a passing control; filing a ticket")
-                tri = triage([verdict.finding])[0]
-                self.tickets.file(tri, plan, version, time.time() - self.t_detect)
+                for tri in triage([verdict.finding], services=self._services, actors=self._actors(),
+                                  labels=self._labels(), past=self.past):
+                    self.tickets.file(tri, plan, version, time.time() - self.t_detect)
+            if verdict.status in ("confirmed", "rejected"):
+                self._settle(inv, verdict.finding.causes if verdict.finding else [], version)
         if phase == "sweep":
             self.sweeps[version] = found
             what = f"{len(found)} findings: {', '.join(found)}" if found else "nothing found"
@@ -507,11 +522,35 @@ class Orchestrator:
         if not todo:
             return set()
         self._to("RETESTING", f"re-running the stored reproduction for {len(todo)} open tickets")
-        for t in todo:
-            result = retest_ticket(self.ctx, self.tickets, t["id"], self.snapshot.version)
-            self._to("RETESTING", f"{t['id']}: {result}")
+        results = retest_tickets(self.ctx, self.tickets, [t["id"] for t in todo], self.snapshot.version,
+                                 deployed_at=self.t_detect)
+        for tid, result in results.items():
+            self._to("RETESTING", f"{tid}: {result}")
         self._publish()
         return {t["invariant_id"] for t in todo}
+
+    def _settle(self, inv: str, causes: list[str], version: str) -> None:
+        """A check that ran in full this cycle settles the open tickets of its invariant: a ticket whose
+        cause it no longer shows is resolved now (otherwise the retest would skip it, as the check ran)."""
+        for t in self.tickets.open_tickets():
+            if t["invariant_id"] == inv and t.get("cause", "") not in causes:
+                self.tickets.record_retest(t["id"], version, "resolved", f"the check ran again on {version} "
+                                           "and no longer shows this cause", self.t_detect)
+
+    def _actors(self) -> dict[str, dict[str, str]]:
+        return {a.name: {"tenant": a.tenant, "role": a.role} for a in self.cfg.accounts}
+
+    def _labels(self) -> dict[str, str]:
+        return {lab.endpoint: lab.label for lab in self.recon.labels} if self.recon else {}
+
+    def _past_findings(self) -> list[dict[str, Any]]:
+        if not self.cfg.past_findings:
+            return []
+        try:
+            return load_past(self.cfg.past_findings)
+        except ValueError as exc:  # a broken input is reported, not fatal: findings are then all new
+            self.rs.event("IDLE", f"past findings not read: {exc}")
+            return []
 
     def _wait_for_deploy(self) -> watcher.Snapshot | None:
         """The next deploy, or None once ``stop()`` is called. With ``monitor_timeout_s`` set, raises
@@ -554,7 +593,8 @@ class Orchestrator:
             return
         self._inv_mtime = mtime
         try:
-            names = hosts(load_inventory(path))
+            self._services = load_inventory(path)
+            names = hosts(self._services)
         except InventoryError as exc:
             self.rs.event(self.state, f"service inventory not read: {exc}")
             return

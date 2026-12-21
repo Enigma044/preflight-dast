@@ -87,6 +87,10 @@ def score(out_dir: Path = ROOT / "out", seeds_path: Path = SEEDS,
     found_ids = sorted({sid for ids in matched.values() for sid in ids if sid in seed_ids})
     scenarios_found = sorted({sid for ids in matched.values() for sid in ids if sid in scenario_ids})
     unmatched = [tid for tid, ids in matched.items() if not ids]
+    # a finding a named person rejected in review is a false positive, whatever it matched (Issue 9)
+    rejected = [t["id"] for t in tickets if (t.get("review") or {}).get("status") == "rejected"]
+    reviewed = [t for t in tickets if (t.get("review") or {}).get("status") in ("confirmed", "rejected")]
+    false_pos = set(unmatched) | set(rejected)
     misses = [{"id": s["id"], "class": s["class"], "title": s["title"], "reason": _miss_reason(s)}
               for s in seeds if s["id"] not in found_ids]
     by_class: dict[str, list[int]] = {}
@@ -101,8 +105,9 @@ def score(out_dir: Path = ROOT / "out", seeds_path: Path = SEEDS,
         "found": len(found_ids), "found_ids": found_ids, "misses": misses, "matched": matched,
         "by_class": {k: f"{v[0]}/{v[1]}" for k, v in by_class.items()},
         "scenarios": {"total": len(scenarios), "found_ids": scenarios_found},
-        "findings": len(tickets), "unmatched_findings": unmatched,
-        "precision": (1 - len(unmatched) / len(tickets)) if tickets and have_truth else None,
+        "findings": len(tickets), "unmatched_findings": unmatched, "rejected_in_review": rejected,
+        "precision": (1 - len(false_pos) / len(tickets)) if tickets and have_truth else None,
+        "review_precision": (1 - len(rejected) / len(reviewed)) if reviewed else None,
         "false_positives_clean_build": (metrics or {}).get("false_positives_clean_build"),
         "deploy_to_first_proof_s": sb.get("deploy_to_first_proof_s"),
         "tickets_resolved": f"{sb.get('resolved', 0)}/{sb.get('findings', 0)}",
@@ -155,10 +160,10 @@ def write_report(r: dict[str, Any], path: Path = ROOT / "docs" / "BENCHMARKS.md"
     miss = "\n".join(f"- **{m['id']}** ({m['class']}): {m['title']}: {m['reason']}" for m in r["misses"])
     prec = "n/a" if r["precision"] is None else f"{r['precision']:.0%}"
     recall = f"{r['found'] / r['total']:.0%}" if r["total"] else "n/a"
-    clean = sorted(k for k, v in r["checks"].items() if v["vulnerable_build"] == "clean")
-    clean_note = (f"{', '.join(clean)} report *clean* on the vulnerable build. Either the target already "
-                  "enforces that rule, or the check's variation did not reach a planted issue; the misses "
-                  "below say which planted issues no check reached." if clean else
+    clean = sorted(k for k, v in r["checks"].items() if v["vulnerable_build"] == "rejected")
+    clean_note = (f"{', '.join(clean)} report *rejected* (the invariant held) on the vulnerable build. "
+                  "Either the target already enforces that rule, or the check's variation did not reach a "
+                  "planted issue; the misses below say which planted issues no check reached." if clean else
                   "Every check found a violation on the vulnerable build.")
     no_check = sum(1 for m in r["misses"] if m["reason"].startswith("no check"))
     text = f"""# Benchmarks

@@ -23,7 +23,29 @@ See the diagrams in the README. Components and where they live:
 `ApiMap` (recon) -> LLM proposes `InvariantCandidate`s -> validated against `CATALOGUE` and the map ->
 `Rulebook` (human confirms) -> `CheckPlan`s -> `Flow` replays the recorded journey to the needed state ->
 a check runs the normal flow + one variation via `ApiClient` -> `verify()` needs 2 violations and a
-passing control -> `triage()` -> `TicketStore` -> after the next deploy `retest_ticket()`.
+passing control -> `triage()` -> `TicketStore` -> after the next deploy `retest_tickets()`.
+
+## Findings: outcomes, identity and lifecycle
+
+- **Verifier outcomes** (`preflight/execution/verifier.py`): `confirmed` (violated in both trials, the same
+  way, with a passing control), `rejected` (the invariant held), `inconclusive` (a failed control, a trial
+  that did not repeat, a failed exchange), `blocked_by_policy` (approval denied or not decided, out of
+  scope, policy refused, kill switch) and `error` (a bug in the check). Only `confirmed` files a ticket.
+- **Identity** (`preflight/triage/triage.py`): one finding per independent cause (INV-08 proves two:
+  `role-fields`, S15, and `internal-route`, S17). The root-cause key is `kind|owner team|cause`, where the
+  cause is the one the check names, or `METHOD endpoint`. Deploys, labels and ids are not part of it, so a
+  repeat is the same ticket and one cause on several endpoints is one ticket that lists "also affects".
+- **Owner**: an ownership rule first (confidence high), then the service inventory (medium), then the
+  default team (low). The rules come first because the fixture's API service owns all of `/api/v1`.
+- **Severity, confidence, scope** are separate fields. Severity is a base level per kind plus modifiers
+  (money per attempt, secrets or PII, anonymous reach, zombie or shadow route), each with its reason.
+- **Lifecycle** (`preflight/reporting/tickets.py`): New -> Needs Review (high, critical) -> Confirmed ->
+  Ticketed -> Fix Deployed -> Retesting -> Resolved, plus Rejected and Accepted Risk (a named human, through
+  `preflight/ui/decisions.py`, on the audit chain) and Reopened (a regression). The loop never waits for a
+  review. A retest runs each plan once for all its tickets and judges each cause on its own; it records
+  time to fix and time to retest.
+- **Past findings** (`inputs.past_findings`): a repeat of an earlier finding is marked as a regression (it
+  was fixed) or as already known.
 
 ## Continuous run
 

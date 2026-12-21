@@ -153,12 +153,23 @@ flowchart TD
     A["Trial 1: normal flow + one variation"] --> B{"Normal flow<br/>behaved correctly?<br/>(negative control)"}
     B -- no --> I1["inconclusive: not reported"]
     B -- yes --> C{"Variation violated<br/>the invariant?"}
-    C -- no --> K["clean: invariant held"]
+    C -- no --> K["rejected: invariant held"]
     C -- yes --> D["Trial 2: fresh state, same variation"]
-    D --> E{"Violated again?"}
+    D --> E{"Violated again,<br/>the same way?"}
     E -- no --> I2["inconclusive: not reported"]
-    E -- yes --> F["FINDING: ticket filed"]
+    E -- yes --> F["confirmed: one ticket per root cause"]
+    F --> G{"High or critical?"}
+    G -- yes --> H["Needs Review: a named human<br/>confirms or rejects (audited)"]
+    G -- no --> T["Ticketed: owner, exports"]
+    H -- confirmed --> T
 ```
+
+A request the policy refuses (approval denied or not decided, out of scope, kill switch) makes the check
+`blocked_by_policy`: like `inconclusive`, it opens no ticket and never counts as clean. Each ticket has a
+root-cause key (kind, owning team, cause), severity with its reasons and a CVSS-style vector, confidence,
+scope (tenants, roles, resources), expected vs actual, a `repro.sh` that rebuilds the prior state with
+placeholder credentials, and a history of every status change with the deploy version. Exports for Jira,
+Slack and Teams are written to `out/exports/` once a ticket is Ticketed; nothing is sent.
 
 ## The 8 property checks
 

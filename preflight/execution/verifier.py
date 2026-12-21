@@ -1,15 +1,27 @@
 """The verifier: the only place a finding is declared.
 
-A finding needs (1) the variation to violate the invariant in a first trial, (2) the normal flow in
-that trial to have behaved correctly (the negative control), and (3) a second, independent trial to
-violate it again. Anything else is "clean" or "inconclusive"; nothing unproven is reported.
-A bug inside a check is an "error" for that check only: the run moves on to the next one. Only
-the kill switch stops the run from inside a check.
+Outcomes:
+
+* ``confirmed``: (1) the variation violated the invariant in a first trial, (2) the normal flow in that
+  trial behaved correctly (the negative control), and (3) a second, independent trial violated it again.
+  Only a confirmed outcome becomes a finding and a ticket.
+* ``rejected``: the invariant held. The suspected vulnerability is not there.
+* ``inconclusive``: no verdict either way: the control failed, the violation did not reproduce, or the
+  check could not run. Never a finding, and never counted as clean.
+* ``blocked_by_policy``: a safety rule stopped the check (approval denied or not given, out of scope,
+  refused by policy, or the kill switch). Never a finding, and never counted as clean.
+* ``error``: a bug inside the check, for that check only: the run moves on to the next one.
+
+Only the kill switch stops the run from inside a check.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
+import shlex
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,9 +29,10 @@ from preflight.discovery.invariant_schema import CheckPlan
 from preflight.safety.killswitch import KillSwitchEngaged
 
 from .checks import REGISTRY
-from .client import Inconclusive
+from .client import Blocked, Inconclusive
 from .oracle import CheckContext, CheckResult
 from .plan_scope import plan_approval
+from .repro import record_steps
 
 REPRODUCTIONS = 2
 
@@ -36,6 +49,9 @@ class Finding:
     impact: dict[str, Any]
     curl: str
     detected_at: float = field(default_factory=time.time)
+    cause: str = ""  # the independent cause this finding proves ("": the check proves one cause)
+    causes: list[str] = field(default_factory=lambda: [""])  # every cause confirmed in both trials
+    repro: list[dict[str, Any]] = field(default_factory=list)  # the second trial's requests, secrets replaced
 
     def to_dict(self) -> dict[str, Any]:
         return self.__dict__.copy()
@@ -44,22 +60,36 @@ class Finding:
 @dataclass
 class Verdict:
     invariant_id: str
-    status: str  # finding | clean | inconclusive | error
+    status: str  # confirmed | rejected | inconclusive | blocked_by_policy | error
     reason: str
     finding: Finding | None = None
     trials: int = 0
 
 
 def curl_repro(ex_evidence: dict[str, Any]) -> str:
-    """A curl command for the variation request (token placeholder; secrets are never stored)."""
-    parts = [f"curl -s -X {ex_evidence['method']} '{ex_evidence['url']}'"]
+    """A curl command for the variation request. Every literal is shell-quoted; the token stays a
+    ``$TOKEN`` placeholder inside double quotes so the shell expands it (secrets are never stored)."""
+    parts = ["curl", "-s", "-X", ex_evidence["method"], shlex.quote(ex_evidence["url"])]
     if ex_evidence["actor"] and "without credentials" not in ex_evidence["label"]:
-        parts.append("-H 'Authorization: Bearer $TOKEN'")
+        parts += ["-H", '"Authorization: Bearer ${TOKEN}"']
     if ex_evidence["request_body"] is not None:
-        import json
-        parts += ["-H 'Content-Type: application/json'",
-                  f"-d '{json.dumps(ex_evidence['request_body'])}'"]
+        parts += ["-H", shlex.quote("Content-Type: application/json"),
+                  "-d", shlex.quote(json.dumps(ex_evidence["request_body"]))]
     return " ".join(parts)
+
+
+@contextlib.contextmanager
+def _recorded(ctx: CheckContext | None) -> Iterator[list]:
+    """Record the calls made inside for the reproduction script (nothing when there is no live client)."""
+    client = getattr(ctx, "client", None)
+    if client is None or not hasattr(client, "transcript"):
+        yield []
+        return
+    client.transcript = log = []
+    try:
+        yield log
+    finally:
+        client.transcript = None
 
 
 def error_reason(exc: Exception) -> str:
@@ -75,8 +105,11 @@ def verify(ctx: CheckContext, plan: CheckPlan) -> Verdict:
                 return Verdict(plan.invariant_id, "inconclusive",
                                "the normal flow did not behave correctly, so the control failed", trials=1)
             if not first.violated:
-                return Verdict(plan.invariant_id, "clean", "the invariant held", trials=1)
-            again: CheckResult = check(ctx, plan, False)
+                return Verdict(plan.invariant_id, "rejected", "the invariant held", trials=1)
+            with _recorded(ctx) as log:  # the trial without the control is the shorter one to replay
+                again: CheckResult = check(ctx, plan, False)
+    except Blocked as exc:
+        return Verdict(plan.invariant_id, "blocked_by_policy", str(exc))
     except Inconclusive as exc:
         return Verdict(plan.invariant_id, "inconclusive", str(exc))
     except KillSwitchEngaged:
@@ -89,11 +122,17 @@ def verify(ctx: CheckContext, plan: CheckPlan) -> Verdict:
     if not first.proof or not again.proof:
         return Verdict(plan.invariant_id, "inconclusive",
                        "the check reported a violation but recorded no evidence of it", trials=2)
-    variation = first.proof[-1].evidence()
+    # A check can prove several independent causes at once (INV-08). A cause counts only if both trials
+    # showed it, so every cause that becomes a finding was reproduced twice.
+    both = {e.cause for e in first.proof} & {e.cause for e in again.proof}
+    if not both:
+        return Verdict(plan.invariant_id, "inconclusive",
+                       "the two trials violated it in different ways: no cause reproduced", trials=2)
+    variation = [e for e in first.proof if e.cause in both][-1].evidence()
     finding = Finding(
         plan.invariant_id, plan.check, plan.method, plan.endpoint,
-        # every violating request of both trials: a check can prove several exposures at once (INV-08)
-        proof=[e.evidence() for e in first.proof] + [e.evidence() for e in again.proof],
+        # every violating request of both trials, for the causes both trials showed
+        proof=[e.evidence() for e in first.proof + again.proof if e.cause in both],
         control=[e.evidence() for e in first.control], reproduced=REPRODUCTIONS,
-        impact=first.impact, curl=curl_repro(variation))
-    return Verdict(plan.invariant_id, "finding", "violated twice; control passed", finding, 2)
+        impact=first.impact, curl=curl_repro(variation), causes=sorted(both), repro=record_steps(log))
+    return Verdict(plan.invariant_id, "confirmed", "violated twice; control passed", finding, 2)

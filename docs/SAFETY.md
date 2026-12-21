@@ -148,7 +148,8 @@ redacted body, the amount and the check label, besides the rule.
 
 With `plan_approvals: true` in the run config (the demo sets it), a person approves one check plan once
 instead of each of its reserved requests. Before a check runs, the agent asks for a plan approval and waits
-for the decision; a denial or no decision in time makes the check inconclusive and nothing of it is sent.
+for the decision; a denial or no decision in time makes the check `blocked_by_policy` and nothing of it is
+sent. It opens no ticket and does not count as clean.
 
 The binding is fixed when the gateway files the request and shown on the card:
 
