@@ -654,11 +654,13 @@ class Gateway:
             "ttl_s": min(self.reserved.ttl_s, ceiling.PLAN_APPROVAL_MAX_TTL_S),
             "variations": [str(v)[:200] for v in variations][:8],
         }
-        rec = self.plan_approvals.request(binding, actor)
-        if self._plan_facts(rec["id"]) is None:  # new: put the binding on the chain before anyone decides
-            self.audit.append("plan_approval_requested", approval_id=rec["id"], actor=actor,
-                              binding_sha256=rec["binding_sha256"], **binding)
-            self._sync_chain()
+
+        def on_chain(new: dict) -> None:  # before the record is saved: on the chain before anyone can decide
+            self.audit.append("plan_approval_requested", approval_id=new["id"], actor=actor,
+                              binding_sha256=new["binding_sha256"], **binding)
+
+        rec = self.plan_approvals.request(binding, actor, on_new=on_chain)
+        self._sync_chain()
         return rec
 
     def close_plan_approval(self, approval_id: str, reason: str = "") -> None:
