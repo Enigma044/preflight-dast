@@ -87,13 +87,22 @@ class CheckContext:
 
         Logins are cached for the whole cycle, but sessions expire (an hour on the target) and a
         redeploy can drop them. So a 401 for one of our tokens means: log in once more (unless a newer
-        token for that account already exists) and retry once. A 401 for any other token, such as one
-        a flow replayed or none at all, is the answer, and so is a 401 to the fresh token: that pair
-        is then remembered, so an endpoint that refuses valid tokens costs one extra login, not one
-        per call."""
+        token for that account already exists) and retry once. Our tokens are the ones this context
+        logged in with and the setup logins the flow reuses across checks. A 401 for any other token, or
+        none at all, is the answer, and so is a 401 to the fresh token: that pair is then remembered, so
+        an endpoint that refuses valid tokens costs one extra login, not one per call."""
         ex = self.client.call(method, path, token=token, actor=actor, **kw)
-        name = self._issued.get(token or "") if ex.status == 401 else None
-        if name is None or (name, method, path) in self._valid_401:
+        if ex.status != 401 or not token:
+            return ex
+        if (name := self._issued.get(token)) is None:
+            setup = self.flow.session_of(token) if self.flow is not None else None
+            if setup is None or (setup, method, path) in self._valid_401:
+                return ex
+            retry = self.client.call(method, path, token=self.flow.renew(token), actor=actor, **kw)
+            if retry.status == 401:
+                self._valid_401.add((setup, method, path))
+            return retry
+        if (name, method, path) in self._valid_401:
             return ex
         current = self._logins.get(name)
         if current is None or current.token == token:  # the newest token was refused

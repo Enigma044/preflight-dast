@@ -953,6 +953,62 @@ def test_a_stale_token_kept_by_a_check_is_retried_with_the_newer_one_without_ano
     assert target.calls[-1] == ("/b", "t2") and target.issued == 2
 
 
+# -- setups reuse one login per account for the cycle --------------------------------------------------
+def test_setups_reuse_one_login_per_account():
+    target = _Sessions()
+    flow = Flow(target, _steps())
+    first, second = flow.prepare(2), flow.prepare(2)
+    assert target.calls == [("login", "t1"), ("/api/v1/holds", "t1"), ("/api/v1/holds", "t1")]
+    assert first.tokens == second.tokens == {"agent@acme.test": "t1"}
+    assert second.live[0] is first.live[0]  # the reused login still feeds id and price lookups
+
+
+def test_a_reused_login_that_expired_logs_in_again_and_retries_the_step_once():
+    target = _Sessions()
+    flow = Flow(target, _steps())
+    flow.prepare(2)
+    target.live.clear()  # the session expired on the target
+    run = flow.prepare(2)
+    assert target.calls[2:] == [("/api/v1/holds", "t1"), ("login", "t2"), ("/api/v1/holds", "t2")]
+    assert run.tokens == {"agent@acme.test": "t2"}
+    flow.prepare(2)
+    assert target.calls[-1] == ("/api/v1/holds", "t2") and target.issued == 2  # the new login is reused
+
+
+def test_a_401_in_setup_after_a_fresh_login_is_inconclusive_and_not_retried():
+    target = _Sessions(refuse_all=True)
+    flow = Flow(target, _steps())
+    with pytest.raises(Inconclusive, match="returned 401"):
+        flow.prepare(2)
+    assert target.calls == [("login", "t1"), ("/api/v1/holds", "t1")]
+
+
+def test_a_check_request_with_an_expired_setup_login_logs_in_again_and_retries_once():
+    target = _Sessions()
+    ctx = CheckContext(target, Flow(target, _steps()), [], {"endpoints": []})
+    run = ctx.flow.prepare(2)
+    stale = run.tokens["agent@acme.test"]
+    target.live.clear()  # the session expired on the target
+    assert ctx.call("POST", "/api/v1/bookings/H-1/pay", token=stale).status == 200
+    before = len(target.calls)
+    ctx.flow.prepare(2)  # the next setup reuses the renewed login
+    assert ctx.call("GET", "/x", token=stale).status == 200  # a check that kept the old token: no new login
+    assert target.calls[before:] == [("/api/v1/holds", "t2"), ("/x", "t1"), ("/x", "t2")]
+    assert target.issued == 2
+
+
+def test_a_401_for_a_renewed_setup_login_is_the_answer_and_remembered():
+    target = _Sessions()
+    ctx = CheckContext(target, Flow(target, _steps()), [], {"endpoints": []})
+    token = ctx.flow.prepare(2).tokens["agent@acme.test"]
+    target.refuse_all = True  # from now on the endpoint refuses even valid tokens
+    assert ctx.call("GET", "/x", token=token).status == 401  # renewed once, still refused
+    before = len(target.calls)
+    assert ctx.call("GET", "/x", token=token).status == 401  # remembered: no login, no second try
+    assert target.calls[before:] == [("/x", "t1")]
+    assert [c for c in target.calls if c[0] == "login"] == [("login", "t1"), ("login", "t2")]
+
+
 # -- a bad command line or config gives a clear error, not a traceback ------------------------------
 def _demo_config():
     import yaml
