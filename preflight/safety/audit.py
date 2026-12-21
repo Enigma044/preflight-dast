@@ -27,7 +27,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Container, Iterator
+from collections.abc import Callable, Container, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -257,8 +257,12 @@ class AuditLog:
         return tail
 
     @classmethod
-    def verify(cls, path: Path | str, expected_head: Head | None = None) -> Verification:
-        """Check every link, and that the log still contains the recorded head (nothing was cut off)."""
+    def verify(cls, path: Path | str, expected_head: Head | None = None, *, reader: ChainReader | None = None,
+               on_entry: Callable[[dict[str, Any]], None] | None = None) -> Verification:
+        """Check every link, and that the log still contains the recorded head (nothing was cut off).
+
+        A caller that needs the entries too passes ``on_entry`` (called for each entry in order) and its own
+        new ``reader``, which afterwards follows only what is appended later: one pass reads the log."""
         p = Path(path)
         anchors = [expected_head] if expected_head else []
         try:
@@ -269,9 +273,10 @@ class AuditLog:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             return Verification(False, 0, f"unreadable head file: {exc}")
 
-        reader = ChainReader(p)
-        for _ in reader.follow(watch={seq for seq, _ in anchors}):
-            pass
+        reader = reader or ChainReader(p)
+        for entry in reader.follow(watch={seq for seq, _ in anchors}):
+            if on_entry is not None:
+                on_entry(entry)
         if reader.error:
             return Verification(False, reader.entries + 1, reader.error)
         if reader.unread_tail().strip():

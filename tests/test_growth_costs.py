@@ -227,3 +227,88 @@ def test_audit_entries_are_normalised_exactly_like_a_json_round_trip():
     with pytest.raises(TypeError):
         _plain({(1, 2): "tuple keys are not JSON"})
 
+
+# -- gateway ------------------------------------------------------------------------------------------
+def test_used_idempotency_keys_and_kept_responses_stay_bounded(policy, tmp_path, monkeypatch):
+    from preflight.safety import gateway
+    from preflight.safety.errors import DuplicateRequest
+    from tests.test_gateway import BASE, make
+
+    monkeypatch.setattr(gateway, "KEYS_MAX", 50)
+    monkeypatch.setattr(gateway, "REPLAY_CACHE", 5)
+    gw, seen, _ = make(policy, tmp_path)
+    for i in range(120):
+        gw.send("POST", f"{BASE}/api/v1/holds", json_body={"n": i}, idempotency_key=f"key-{i:08d}")
+    assert len(gw._keys) == 50 and next(iter(gw._keys)) == "key-00000070"  # the oldest were forgotten
+    assert sum(a.response is not None for a in gw._keys.values()) == 5  # only the newest responses kept
+    assert gw.send("POST", f"{BASE}/api/v1/holds", json_body={"n": 119},
+                   idempotency_key="key-00000119").replayed  # a recent key still replays
+    with pytest.raises(DuplicateRequest):  # and still refuses a different request under it
+        gw.send("POST", f"{BASE}/api/v1/holds", json_body={"n": 0}, idempotency_key="key-00000119")
+    with pytest.raises(DuplicateRequest):  # a used key whose response was dropped is never sent again
+        gw.send("POST", f"{BASE}/api/v1/holds", json_body={"n": 100}, idempotency_key="key-00000100")
+    assert len(seen) == 120
+
+
+def test_releasing_a_key_does_not_scan_every_key(policy, tmp_path):
+    from tests.test_gateway import BASE, make
+
+    gw, _, _ = make(policy, tmp_path)
+
+    class Counting(type(gw._keys)):
+        scans = 0
+
+        def values(self):
+            Counting.scans += 1
+            return super().values()
+
+    gw._keys = Counting(gw._keys)
+    for i in range(30):
+        gw.send("GET", f"{BASE}/a", idempotency_key=f"key-{i:08d}")
+    assert Counting.scans == 0  # it used to list every answered key on each release
+
+
+def test_a_request_waiting_for_a_token_holds_no_concurrency_slot(policy, tmp_path):
+    from tests.test_gateway import BASE, make
+
+    text = (policy / "limits.yaml").read_text().replace("max_concurrency: 2", "max_concurrency: 1")
+    (policy / "limits.yaml").write_text(text)
+    gw, _, clock = make(policy, tmp_path)
+    slots = gw._channels["target"].slots
+    free_while_waiting = []
+    real_sleep = gw._sleep
+
+    def sleep(s):  # called only while a request waits for its token
+        acquired = slots.acquire(blocking=False)
+        free_while_waiting.append(acquired)
+        if acquired:
+            slots.release()
+        real_sleep(s)
+
+    gw._sleep = sleep
+    for _ in range(gw.limits.burst + 3):
+        gw.send("GET", f"{BASE}/a")
+    assert free_while_waiting and all(free_while_waiting)
+
+
+def test_the_gateway_reads_the_audit_log_once_at_start(policy, tmp_path, monkeypatch):
+    from preflight.safety import audit
+    from preflight.safety.gateway import Gateway
+    from tests.test_gateway import BASE, make
+
+    gw, _, _ = make(policy, tmp_path)
+    for _ in range(5):
+        gw.send("GET", f"{BASE}/a")
+    gw.close()
+    reads = []
+    real = audit.ChainReader.follow
+
+    def follow(self, watch=()):
+        if self.offset == 0:
+            reads.append(self.path.name)
+        return real(self, watch)
+    monkeypatch.setattr(audit.ChainReader, "follow", follow)
+    again = Gateway(out_dir=tmp_path / "out", scope_path=policy / "scope.yaml",
+                    limits_path=policy / "limits.yaml", reserved_path=policy / "reserved_actions.yaml")
+    assert reads == ["audit.jsonl"]  # verified and read for approvals in one pass (it was two)
+    again.close()
