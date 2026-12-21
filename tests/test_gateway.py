@@ -257,3 +257,58 @@ def test_slow_target_triggers_backoff(policy, tmp_path):
     for _ in range(8):
         gw.send("GET", f"{BASE}/a")
     assert any(e["event"] == "backoff" for e in events(gw))
+
+
+# -- copies released together (the race check) ------------------------------------------------------------
+def test_copies_released_together_are_all_checked_then_all_sent(policy, tmp_path):
+    import threading
+
+    gw, seen, _ = make(policy, tmp_path)
+    wire, out = threading.Barrier(2), []
+
+    def copy():
+        with gw.released_together(wire):
+            out.append(gw.send("GET", BASE + "/api/v1/me", purpose="copy").status)
+
+    workers = [threading.Thread(target=copy) for _ in range(2)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(10)
+    assert out == [200, 200] and len(seen) == 2 and gw.stats["sent"] == 2
+    assert gw.send("GET", BASE + "/api/v1/me").status == 200  # outside the block: no waiting
+
+
+def test_a_copy_whose_partner_never_arrives_is_recorded_and_not_sent(policy, tmp_path):
+    import threading
+
+    gw, seen, _ = make(policy, tmp_path)
+    with gw.released_together(threading.Barrier(2), wait_s=0.2), pytest.raises(TransportError):
+        gw.send("GET", BASE + "/api/v1/me", purpose="lonely copy")
+    assert seen == [] and gw.stats["sent"] == 0
+    last = events(gw)[-2:]
+    assert last[0]["event"] == "request" and last[1]["event"] == "response"  # checked and recorded first
+    assert last[1]["data"]["error"] == "NotSent" and last[1]["data"]["id"] == last[0]["data"]["id"]
+
+
+def test_the_kill_switch_pressed_while_a_copy_waits_stops_it(policy, tmp_path):
+    import threading
+
+    gw, seen, _ = make(policy, tmp_path)
+    wire, raised = threading.Barrier(2), []
+
+    def copy():
+        with gw.released_together(wire):
+            try:
+                gw.send("GET", BASE + "/api/v1/me", purpose="copy")
+            except KillSwitchEngaged as exc:
+                raised.append(exc)
+
+    t = threading.Thread(target=copy)
+    t.start()
+    while wire.n_waiting == 0:  # the copy passed every check and waits at the wire
+        t.join(0.01)
+    gw.killswitch.engage("operator pressed the kill switch")
+    wire.wait(5)  # its partner arrives after the switch
+    t.join(10)
+    assert raised and seen == [] and gw.stats["sent"] == 0
