@@ -552,3 +552,49 @@ def inv17_legacy_version_parity(ctx: CheckContext, plan: CheckPlan, with_control
 
 
 REGISTRY["legacy_version_parity"] = inv17_legacy_version_parity  # Issue 8
+
+# Identity, injection, server-side and hygiene checks live in their own modules; imported last because they
+# use this module's neighbours (oracle, client) and nothing from here.
+from .identity_checks import (  # noqa: E402
+    inv09_recovery_binding,
+    inv10_identity_change_proof,
+    inv11_session_revocation,
+    inv26_login_hardening,
+    inv27_session_rotation,
+    inv28_reset_token_strength,
+    inv29_reset_token_expiry,
+    inv30_account_takeover,
+)
+from .surface_checks import (  # noqa: E402
+    inv12_sql_injection,
+    inv13_ssrf,
+    inv14_unsigned_webhook,
+    inv15_file_access,
+    inv16_error_leak,
+    inv31_rate_limit,
+    inv32_anonymous_access,
+    inv33_open_redirect,
+    inv34_unsigned_token,
+    inv35_template_injection,
+)
+
+REGISTRY.update({
+    "recovery_binding": inv09_recovery_binding,
+    "identity_change_proof": inv10_identity_change_proof,
+    "session_revocation": inv11_session_revocation,
+    "sql_injection": inv12_sql_injection,
+    "ssrf": inv13_ssrf,
+    "unsigned_webhook": inv14_unsigned_webhook,
+    "file_access": inv15_file_access,
+    "error_leak": inv16_error_leak,
+    "login_hardening": inv26_login_hardening,
+    "session_rotation": inv27_session_rotation,
+    "reset_token_strength": inv28_reset_token_strength,
+    "reset_token_expiry": inv29_reset_token_expiry,
+    "account_takeover": inv30_account_takeover,
+    "rate_limit": inv31_rate_limit,
+    "anonymous_access": inv32_anonymous_access,
+    "open_redirect": inv33_open_redirect,
+    "unsigned_token": inv34_unsigned_token,
+    "template_injection": inv35_template_injection,
+})

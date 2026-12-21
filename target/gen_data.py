@@ -31,7 +31,16 @@ from fastapi.testclient import TestClient
 
 from . import bugs
 from .app import FEATURE_ROUTES, app
-from .store import DEPLOY_TOKEN, PASSWORD, VICTIMS, mailbox_key, persona_password, victim_email, world
+from .store import (
+    ATTACKER_EMAIL,
+    DEPLOY_TOKEN,
+    PASSWORD,
+    VICTIMS,
+    mailbox_key,
+    persona_password,
+    victim_email,
+    world,
+)
 
 OUT = Path(__file__).resolve().parent / "data"
 ANCHOR = datetime(2026, 11, 19, tzinfo=UTC)
@@ -311,6 +320,23 @@ def router_dump(version: str = "v1.0.0", features: tuple[str, ...] = ()) -> dict
     return {"version": version, "routes": [{"method": m, "path": p, "name": n} for m, p, n in routes]}
 
 
+def identity_personas() -> dict[str, dict[str, str]]:
+    """The disposable identity-test accounts the identity checks change and give back: the attacker persona
+    and every victim, each with the key to its synthetic mailbox and a spare address (with its key) that no
+    account uses, for the e-mail change checks."""
+    def entry(email: str, n: int | None = None) -> dict[str, str]:
+        e = {"email": email, "password": persona_password(email), "mailbox_key": mailbox_key(email)}
+        if n is not None:
+            spare = f"moved-{n:02d}@spare.test"
+            e |= {"spare_email": spare, "spare_mailbox_key": mailbox_key(spare)}
+        return e
+
+    # The recorded journeys sign in as the last victim (see journeys()): it stays out of the pool, so a check
+    # never changes an account a replayed journey expects as recorded.
+    return {"attacker": entry(ATTACKER_EMAIL)} | {f"victim_{n:02d}": entry(victim_email(n), n)
+                                                    for n in range(1, VICTIMS)}
+
+
 def write_test_accounts() -> Path:
     """Hand the tester the credentials of the target's own synthetic accounts, as a test environment would.
 
@@ -323,7 +349,7 @@ def write_test_accounts() -> Path:
         accounts[f"{domain.split('.')[0]}_{local}"] = {"email": u.email, "password": PASSWORD}
     path = OUT / "test_accounts.yaml"
     text = ("# Synthetic accounts of the local target, written by `python -m target.gen_data`. Git-ignored.\n"
-            + yaml.safe_dump({"accounts": accounts}, sort_keys=True))
+            + yaml.safe_dump({"accounts": accounts, "personas": identity_personas()}, sort_keys=True))
     path.unlink(missing_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:

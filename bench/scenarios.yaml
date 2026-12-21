@@ -1,5 +1,6 @@
 # Public ground truth for the scenarios planted in target code after the 28 (target/bugs.py SCENARIO_BUG_IDS):
-# the event scenario S29 and the business-logic examples from the brief, S30-S33.
+# the event scenarios S29 and S41, the business-logic examples from the brief, S30-S33, and the brief's classes
+# that had no planted example, S34-S37 and S40, and the retired supplier callback S38 (zombie API).
 # Same schema as the private seeds/seeds.yaml. These count for precision and are reported on their own;
 # recall stays measured on the private seeds only.
 seeds:
@@ -33,3 +34,45 @@ seeds:
     method: POST
     endpoint: /api/v1/bookings/{bid}/refunds
     kinds: [concurrent_refund]
+  - id: S34
+    class: server_side
+    title: A passport-scan upload trusts the client's content type and file name (HTML stored, path escapes)
+    method: POST
+    endpoint: /api/v1/customers/{cid}/documents
+    kinds: [file_access]
+  - id: S35
+    class: api_hygiene
+    title: The continue link after login redirects to any site
+    method: GET
+    endpoint: /api/v1/auth/continue
+    kinds: [open_redirect]
+  - id: S36
+    class: auth_session
+    title: The partner API accepts unsigned (alg none) tokens
+    method: GET
+    endpoint: /api/v1/partner/bookings
+    kinds: [unsigned_token]
+  - id: S37
+    class: injection
+    title: The agency template preview evaluates expressions in the text
+    method: POST
+    endpoint: /api/v1/agency/templates/preview
+    kinds: [template_injection]
+  - id: S40
+    class: api_hygiene
+    title: No rate limit (no 429, no RateLimit headers) on login
+    method: POST
+    endpoint: /api/v1/auth/login
+    kinds: [rate_limit]
+  - id: S41
+    class: access_control
+    title: The agency notices endpoint released in v1.2.0 answers without a login
+    method: GET
+    endpoint: /api/v1/agency/notices
+    kinds: [anonymous_access]
+  - id: S38
+    class: zombie_api
+    title: The retired supplier callback /webhooks/supplier/v1 is still routed and accepts unsigned callbacks
+    method: POST
+    endpoint: /webhooks/supplier/v1
+    kinds: [unsigned_webhook]

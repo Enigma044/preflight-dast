@@ -19,6 +19,12 @@ allowed_methods:
   - PATCH
   - DELETE
 # Optional: allowed_path_prefixes, for example [/api/v1]. Default: every path except /_deploy.
+# Test-harness paths (starting with /_) the agent may read and never write. Every other harness path is
+# refused. /_version is what the deploy watcher polls; the synthetic mailbox is where the identity checks
+# read their own reset and confirmation mail.
+read_only_paths:
+  - /_version
+  - /_mail/messages
 
 # LLM channel (separate from the target scope). Empty = LLM calls are refused.
 # Its ceiling is https POST to api.anthropic.com:443/v1/messages and nothing else.

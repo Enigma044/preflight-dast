@@ -73,9 +73,10 @@ class ApiClient:
 
     def call(self, method: str, path: str, *, token: str | None = None, json: Any = None,
              params: dict[str, Any] | None = None, label: str = "", actor: str = "",
-             purpose: str = "") -> Exchange:
+             purpose: str = "", headers: dict[str, str] | None = None) -> Exchange:
+        """``headers``: extra request headers (a mailbox key, a partner token); ``token`` wins over them."""
         url = self.base + path
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        headers = {**(headers or {}), **({"Authorization": f"Bearer {token}"} if token else {})}
         purpose = f"{purpose}: {label}" if purpose and label and purpose != label else purpose or label
         approval_id = None
         key = uuid.uuid4().hex  # one logical call reaches the target at most once

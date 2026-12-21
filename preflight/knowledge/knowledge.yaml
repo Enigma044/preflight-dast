@@ -63,6 +63,24 @@ applicability:
     - methods: [GET]
       response_fields_any: [passport_no, dob, supplier_cost, internal_margin, password, secret, api_key,
                             jwt_secret, deploy_token, supplier_webhook_key]
+  INV-09:
+    - {steps: [password_reset.confirm]}
+  INV-10:
+    - {steps: [email_change.change]}
+  INV-11:
+    - {methods: [POST], path: '/auth/logout$'}
+    - {methods: [POST], path: '/me/password$'}
+    - {steps: [password_reset.confirm]}
+  INV-12:
+    - {steps: [booking_lifecycle.search]}
+  INV-13:
+    - {methods: [POST], path: '/test-connection$'}
+  INV-14:
+    - {methods: [POST], path: '^/webhooks?/'}
+  INV-15:
+    - {methods: [POST], path: '/documents$'}
+  INV-16:
+    - {methods: [GET], path_param: true}
   INV-18:
     - {methods: [PATCH, PUT], path: '/(users|members|accounts)/\{[a-z_]+\}$'}
   INV-19:
@@ -82,3 +100,24 @@ applicability:
   # Issue 8: an old version of a read must refuse what its newer version refuses (S16, the v0 booking API)
   INV-17:
     - {methods: [GET], newer_version: true}
+  INV-26:
+    - {methods: [POST], path: '/auth/login$'}
+  INV-27:
+    - {steps: [email_change.step_up]}
+  INV-28:
+    - {steps: [password_reset.request]}
+  INV-29:
+    - {steps: [password_reset.request]}
+  INV-30:
+    - {steps: [email_change.change]}
+  INV-31:
+    - {methods: [POST], path: '/auth/login$'}
+  # proposed only for endpoints a later deploy added (preflight/discovery/rules.py NEW_ENDPOINTS_ONLY)
+  INV-32:
+    - {methods: [GET]}
+  INV-33:
+    - {methods: [GET], path: '/(continue|redirect|return|callback)$'}
+  INV-34:
+    - {methods: [GET], path: '/partner/'}
+  INV-35:
+    - {methods: [POST], path: '/(templates?/)?preview$'}

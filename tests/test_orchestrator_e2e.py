@@ -17,6 +17,7 @@ from preflight.orchestrator.config import Config
 from preflight.orchestrator.machine import Orchestrator
 from preflight.safety.approval import ApprovalQueue
 from preflight.safety.gateway import Gateway
+from preflight.safety.vault import load_personas
 from target import gen_data
 from target.app import app
 from target.store import DEPLOY_TOKEN, PASSWORD
@@ -37,7 +38,22 @@ FIRST_DEPLOY = sorted(["INV-01", "INV-02", INV02_INVOICES, "INV-03", "INV-05", "
                        "INV-20@POST /api/v1/bookings", "INV-21@POST /api/v1/holds",
                        "INV-22@POST /api/v1/bookings/{booking_id}/coupon",
                        "INV-23@POST /api/v1/bookings/{booking_id}/rebook",
-                       "INV-24@POST /api/v1/wallet/payouts"])
+                       "INV-24@POST /api/v1/wallet/payouts",
+                       # issue 7: identity and session (S18, S19, S21-S25, S27, S28, the takeover chain),
+                       # injection (S12, S37), server side (S13, S14, S34), API hygiene (S20, S35, S36, S40)
+                       "INV-09@POST /api/v1/auth/password-reset/confirm",
+                       "INV-10@PATCH /api/v1/agency/profile/email",
+                       "INV-11@POST /api/v1/auth/logout", "INV-11@POST /api/v1/auth/password-reset/confirm",
+                       "INV-11@POST /api/v1/me/password", "INV-12@GET /api/v1/search",
+                       "INV-13@POST /api/v1/suppliers/test-connection", "INV-14@POST /webhooks/supplier",
+                       "INV-14@POST /webhooks/supplier/v1",  # S38, the retired callback (Issue 8)
+                       "INV-15@POST /api/v1/customers/{customer_id}/documents",
+                       "INV-16@GET /api/v1/invoices/{invoice_id}", "INV-26@POST /api/v1/auth/login",
+                       "INV-27@POST /api/v1/auth/step-up", "INV-28@POST /api/v1/auth/password-reset/request",
+                       "INV-30@PATCH /api/v1/agency/profile/email", "INV-31@POST /api/v1/auth/login",
+                       "INV-33@GET /api/v1/auth/continue", "INV-34@GET /api/v1/partner/bookings",
+                       "INV-35@POST /api/v1/agency/templates/preview"])
+TAKEOVER = "INV-30@PATCH /api/v1/agency/profile/email"
 
 
 @pytest.fixture
@@ -72,6 +88,7 @@ def rig(tmp_path):
     (data / "j.har").write_text(json.dumps(gen_data.journeys()))
     (data / "l90.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
     (data / "l30.jsonl").write_text("\n".join(json.dumps(r) for r in rows if r["ts"] >= "2026-10-20"))
+    (data / "accounts.yaml").write_text(json.dumps({"personas": gen_data.identity_personas()}))
     out = tmp_path / "out"
     cfg = Config(
         root=ROOT, base_url=base, har=data / "j.har", logs_30d=data / "l30.jsonl",
@@ -79,7 +96,7 @@ def rig(tmp_path):
         accounts=[Account(f"{t}_{r}", t, r, f"{e}@{t}.test", PASSWORD) for t in ("acme", "beta")
                   for r, e in (("admin", "admin"), ("agent", "agent"), ("sub_agent", "sub"))],
         out_dir=out, recordings_dir=ROOT / "demo" / "recordings", approval_wait_s=20,
-        confirm_wait_s=20, poll_s=0.2, monitor_timeout_s=30)
+        confirm_wait_s=20, poll_s=0.2, monitor_timeout_s=30, personas=load_personas(data / "accounts.yaml"))
     gw = Gateway(out_dir=out, scope_path=pol / "scope.yaml", limits_path=pol / "limits.yaml",
                  reserved_path=pol / "reserved_actions.yaml")
     orch = Orchestrator(cfg, gw, RecordedLLM(cfg.recordings_dir))
@@ -137,6 +154,13 @@ def test_full_loop_deploy_to_auto_close(rig):
         assert t["owner"]["team"] and t["curl"] and t["suggested_fix"] and t["impact"]
         assert [h["event"] for h in t["history"]] == ["opened", "resolved"]
     assert orch.sweeps == {"v1.1.0": []}  # the regression sweep of the fixed build found nothing
+    # the account-takeover chain ran through the orchestrator: one finding with every step proven on the
+    # vulnerable build; on the fixed build its check is clean (step 2 is refused), and so is every legitimate
+    # flow the fixed build's sweep ran
+    chain = next(t for t in tickets if t["invariant_id"] == TAKEOVER)
+    assert chain["kind"] == "account_takeover" and chain["severity"] == "critical"
+    assert orch.checks[TAKEOVER]["status"] == "finding"
+    assert chain["history"][-1]["event"] == "resolved" and "step 2 blocked" in chain["history"][-1]["detail"]
 
     # INV-08 keeps every violating request: the booking read (PII, margin) and the debug route
     inv08 = next(t for t in tickets if t["invariant_id"] == "INV-08")
@@ -271,9 +295,11 @@ def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
     orch, deploy, human, stop = rig
     feature = ["booking_documents"]
     later = [("v1.1.0", "fixed", [], []),
-             ("v1.2.0", "vulnerable", bugs.BUG_IDS + bugs.LOGIC_BUG_IDS, feature),  # only S29 is live
-             ("v1.3.0", "vulnerable",
-              [b for b in bugs.BUG_IDS if b != "S08"] + ["S29"] + bugs.LOGIC_BUG_IDS, feature)]
+             ("v1.2.0", "vulnerable",
+              bugs.BUG_IDS + bugs.LOGIC_BUG_IDS + bugs.BRIEF_BUG_IDS + bugs.INVENTORY_BUG_IDS,
+              feature),  # only S29 is live
+             ("v1.3.0", "vulnerable", [b for b in bugs.BUG_IDS if b != "S08"] + ["S29"] + bugs.LOGIC_BUG_IDS
+              + bugs.BRIEF_BUG_IDS + bugs.INVENTORY_BUG_IDS, feature)]
     status, watching = {}, []
 
     def driver():
@@ -315,12 +341,14 @@ def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
     # only the new endpoint's proposal needed a person after the first deploy
     book = [json.loads(x)["data"] for x in orch.gw.audit.path.read_text().splitlines()
             if json.loads(x)["event"] == "rulebook"]
-    # v1.0.0: 8 from the recorded LLM fixture + 22 knowledge.yaml instances. Issue 6 added 11 of them:
+    # v1.0.0: 8 from the recorded LLM fixture + 47 knowledge.yaml instances. Issue 6 added 11 of them:
     # INV-18..25 (8), INV-06 on ticket, and INV-07 (another agency) on the new coupon and rebook routes.
-    # Issue 8 added INV-17 on GET /api/v0/bookings/{booking_id}, the one read with a newer version.
-    proposed = 30
-    assert [b["new"] for b in book] == [proposed, 0, 1, 0]
-    assert [b["carried"] for b in book[1:]] == [proposed, proposed, proposed + 1]
+    # Issue 7 added 24: INV-09..15, INV-26..31 and INV-33..35 (INV-11 on 3 routes) and INV-16 on 7 id reads.
+    # Issue 8 added 2: INV-17 on GET /api/v0/bookings/{booking_id} and INV-14 on the retired callback.
+    # v1.2.0: the new documents read gets INV-02, INV-16 and INV-32 (an anonymous call, new endpoints only).
+    proposed = 55
+    assert [b["new"] for b in book] == [proposed, 0, 3, 0]
+    assert [b["carried"] for b in book[1:]] == [proposed, proposed, proposed + 3]
     docs_ticket = next(t for t in orch.tickets.all() if t["invariant_id"] == DOCS)
     assert docs_ticket["opened_on_version"] == "v1.2.0"
     m = orch.rs.data["milestones"]["v1.2.0"]

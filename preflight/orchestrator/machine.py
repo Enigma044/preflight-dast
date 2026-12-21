@@ -20,6 +20,7 @@ from preflight.discovery.rules import propose_from_graph
 from preflight.execution.client import ApiClient
 from preflight.execution.flow import Flow
 from preflight.execution.oracle import CheckContext
+from preflight.execution.personas import PersonaPool
 from preflight.execution.registry import check_for
 from preflight.execution.verifier import verify
 from preflight.knowledge.graph import KnowledgeGraph
@@ -63,6 +64,7 @@ class Orchestrator:
         self.rule_skips: list[dict[str, str]] = []  # rule matches not turned into checks, and why
         self.unplanned: list[str] = []
         self.ctx: CheckContext | None = None
+        self.personas = PersonaPool(cfg.personas)  # one pool for the run: a set-aside persona stays aside
         self.snapshot: watcher.Snapshot | None = None
         self.t_detect = time.time()
         self.first_proof_s: float | None = None  # seconds from deploy detection to first proof
@@ -214,7 +216,7 @@ class Orchestrator:
         assert self.recon is not None
         return CheckContext(self.client, Flow(self.client, load_steps(self.cfg.har)),
                             self.cfg.accounts, self.recon.amap.to_dict(),
-                            version=self.snapshot.version if self.snapshot else "")
+                            version=self.snapshot.version if self.snapshot else "", personas=self.personas)
 
     def _cycle(self, snap: watcher.Snapshot) -> None:
         """One deploy: map and diff, propose, confirm, then test in priority order:

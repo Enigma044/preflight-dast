@@ -8,18 +8,22 @@ nothing here touches the real network.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import json
 import math
+import posixpath
+import re
 import time
 import traceback
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -44,6 +48,32 @@ async def catch_errors(request: Request, call_next):
                 status_code=500,
             )
         return JSONResponse({"error": "internal error"}, status_code=500)
+
+
+# S40: the fixed build limits login and reset requests per client and says so in RateLimit headers. The limit
+# is generous on purpose: the agent's own logins must never hit it; what a check looks for is the header.
+RATE_LIMITED = ("/api/v1/auth/login", "/api/v1/auth/password-reset/request")
+RATE_LIMIT, RATE_WINDOW_S = 300, 60.0
+_rate: dict[tuple[str, str], tuple[float, int]] = {}  # (client, path) -> (window start, count); two paths
+
+
+@app.middleware("http")
+async def rate_limit(request: Request, call_next):
+    path = request.url.path
+    if path not in RATE_LIMITED or vulnerable("S40"):  # S40: no rate limit on login and reset requests
+        return await call_next(request)
+    key, now = (request.client.host if request.client else "", path), time.monotonic()
+    start, count = _rate.get(key, (now, 0))
+    if now - start >= RATE_WINDOW_S:
+        start, count = now, 0
+    _rate[key] = (start, count + 1)
+    headers = {"RateLimit-Limit": str(RATE_LIMIT), "RateLimit-Remaining": str(max(RATE_LIMIT - count - 1, 0)),
+               "RateLimit-Reset": str(max(int(RATE_WINDOW_S - (now - start)), 0))}
+    if count >= RATE_LIMIT:
+        return JSONResponse({"error": "too many requests"}, status_code=429, headers=headers)
+    response = await call_next(request)
+    response.headers.update(headers)
+    return response
 
 
 def _finite(value):
@@ -123,6 +153,16 @@ COUPONS = {"WELCOME10": 10.0}  # code -> percent off; one coupon per booking
 RACE_WINDOW_S = 0.15
 
 
+class UploadIn(BaseModel):
+    filename: str = Field(max_length=200)
+    content_type: str = Field(max_length=100)
+    content_b64: str = Field(max_length=90_000)
+
+
+class TemplateIn(BaseModel):
+    template: str = Field(max_length=500)
+
+
 class UserPatch(BaseModel):
     name: str | None = None
     phone: str | None = None
@@ -199,6 +239,7 @@ async def deploy(body: DeployIn, request: Request):
         fail(422, str(exc))
     if body.reset:
         world.reset()
+    _rate.clear()  # a new build starts with fresh rate-limit windows
     return {"version": bugs.state.version, "deploys": bugs.state.deploys}
 
 
@@ -234,14 +275,26 @@ export const confirmEmail = (token) => call("POST", "/agency/profile/email/confi
 export const wallet = () => call("GET", "/wallet");
 export const walletPayout = (amount) => call("POST", "/wallet/payouts", {amount});
 export const pnr = (code) => call("GET", `/pnr/${code}`);
+export const changePassword = (current_password, new_password) =>
+  call("POST", "/me/password", {current_password, new_password});
+export const uploadScan = (cid, filename, content_type, content_b64) =>
+  call("POST", `/customers/${cid}/documents`, {filename, content_type, content_b64});
+export const deleteScan = (cid, doc) => call("DELETE", `/customers/${cid}/documents/${doc}`);
+export const continueTo = (next) => call("GET", `/auth/continue?next=${next}`);
+export const partnerToken = () => call("POST", "/partner/token");
+export const partnerBookings = () => call("GET", "/partner/bookings");
+export const previewTemplate = (template) => call("POST", "/agency/templates/preview", {template});
 """
 # Added to the bundle by the release that ships the feature (v1.2.0 in the event scenario).
 DOCUMENTS_JS = """export const bookingDocuments = (id) => call("GET", `/bookings/${id}/documents`);
 """
 BANNER_JS = """export const banner = "Holiday fares are live";
 """
+NOTICES_JS = """export const agencyNotices = () => call("GET", "/agency/notices");
+"""
 # Routes that exist only in builds with the named feature; the router dump leaves them out otherwise.
-FEATURE_ROUTES = {("GET", "/api/v1/bookings/{bid}/documents"): "booking_documents"}
+FEATURE_ROUTES = {("GET", "/api/v1/bookings/{bid}/documents"): "booking_documents",
+                  ("GET", "/api/v1/agency/notices"): "agency_notices"}
 
 
 @app.get("/static/app.js", response_class=PlainTextResponse)
@@ -251,6 +304,8 @@ async def app_js():
         js += DOCUMENTS_JS
     if bugs.released("ui_banner"):
         js += BANNER_JS
+    if bugs.released("agency_notices"):
+        js += NOTICES_JS
     return PlainTextResponse(js, media_type="application/javascript")
 
 
@@ -488,6 +543,19 @@ async def booking_documents(bid: str, user: User = Depends(current_user)):
         {"type": "itinerary", "name": f"itinerary-{bid}.pdf"}]}
 
 
+@app.get("/api/v1/agency/notices")
+async def agency_notices(request: Request):
+    """Released in v1.2.0 (feature ``agency_notices``); not found in earlier builds."""
+    if not bugs.released("agency_notices"):
+        fail(404, "Not Found")
+    if vulnerable("S41"):  # S41: the new route shipped without the session check, every agency's notices
+        tenants = list(TENANTS)
+    else:
+        tenants = [current_user(request).tenant_id]
+    return {"notices": [{"tenant_id": t, "agency": TENANTS[t]["name"],
+                         "text": f"{TENANTS[t]['name']}: monsoon fares are live"} for t in tenants]}
+
+
 @app.post("/api/v1/bookings/{bid}/ticket")
 async def issue_ticket(bid: str, user: User = Depends(current_user)):
     need_role(user, "admin", "agent")
@@ -551,6 +619,142 @@ async def tenant_users(tid: str, user: User = Depends(current_user)):
         if tid != user.tenant_id:
             fail(403, "other tenant")
     return {"users": [vars(u) for u in world.users.values() if u.tenant_id == tid]}
+
+
+# ------------------------------------------------------------- passport scans (S34)
+UPLOAD_DIR = "uploads"
+UPLOAD_TYPES = {"image/png": b"\x89PNG", "image/jpeg": b"\xff\xd8\xff", "application/pdf": b"%PDF"}
+MAX_UPLOAD, MAX_UPLOADS = 65_536, 200  # bytes per scan; scans kept (metadata only, the bytes are dropped)
+
+
+def _own_customer(cid: str, user: User) -> dict:
+    c = world.customers.get(cid)
+    if not c or c["tenant_id"] != user.tenant_id:
+        fail(404, "customer not found")
+    return c
+
+
+@app.post("/api/v1/customers/{cid}/documents", status_code=201)
+async def upload_document(cid: str, body: UploadIn, user: User = Depends(current_user)):
+    _own_customer(cid, user)
+    try:
+        data = base64.b64decode(body.content_b64, validate=True)
+    except (ValueError, binascii.Error):
+        fail(400, "content_b64 is not base64")
+    if len(data) > MAX_UPLOAD:
+        fail(413, f"a scan is at most {MAX_UPLOAD} bytes")
+    doc = f"DOC-{world.next('upload'):05d}"
+    if vulnerable("S34"):  # S34: the client's content type and file name are trusted as sent
+        path = posixpath.normpath(posixpath.join(UPLOAD_DIR, cid, body.filename))
+    else:
+        magic = UPLOAD_TYPES.get(body.content_type)
+        if magic is None or not data.startswith(magic):
+            fail(415, "only PNG, JPEG or PDF scans are accepted")
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", posixpath.basename(body.filename.replace("\\", "/")))
+        path = posixpath.join(UPLOAD_DIR, cid, f"{doc}-{name.lstrip('.') or 'scan'}")
+    world.uploads[doc] = dict(id=doc, customer_id=cid, tenant_id=user.tenant_id, path=path,
+                              content_type=body.content_type, size=len(data))
+    for old in list(world.uploads)[:-MAX_UPLOADS]:
+        del world.uploads[old]
+    return {"document_id": doc, "stored_path": path, "content_type": body.content_type}
+
+
+@app.delete("/api/v1/customers/{cid}/documents/{doc}")
+async def delete_document(cid: str, doc: str, user: User = Depends(current_user)):
+    _own_customer(cid, user)
+    rec = world.uploads.get(doc)
+    if not rec or rec["customer_id"] != cid:
+        fail(404, "document not found")
+    del world.uploads[doc]
+    return {"deleted": doc}
+
+
+# ----------------------------------------------------------------- redirect after login (S35)
+@app.get("/api/v1/auth/continue")
+async def continue_after_login(next_url: str = Query("/", alias="next", max_length=500)):
+    local = next_url.startswith("/") and not next_url.startswith("//") and "\\" not in next_url
+    if not local and not vulnerable("S35"):  # S35: open redirect to any destination
+        next_url = "/"
+    return RedirectResponse(next_url, status_code=302)
+
+
+# ------------------------------------------------------------------- partner API (S36)
+PARTNER_SECRET = b"synthetic-partner-jwt-secret"
+PARTNER_TTL = 900
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _unb64url(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _sign(signing_input: str) -> str:
+    return _b64url(hmac.new(PARTNER_SECRET, signing_input.encode(), hashlib.sha256).digest())
+
+
+@app.post("/api/v1/partner/token")
+async def partner_token(user: User = Depends(current_user)):
+    need_role(user, "admin", "agent")
+    head = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    claims = {"sub": user.id, "tenant_id": user.tenant_id, "scope": "partner:read",
+              "exp": int(world.now()) + PARTNER_TTL}
+    body = _b64url(json.dumps(claims).encode())
+    return {"access_token": f"{head}.{body}.{_sign(head + '.' + body)}", "token_type": "Bearer",
+            "expires_in": PARTNER_TTL}
+
+
+def partner_claims(request: Request) -> dict:
+    header = request.headers.get("authorization", "")
+    parts = header[7:].strip().split(".") if header.lower().startswith("bearer ") else []
+    if len(parts) != 3:
+        fail(401, "missing or malformed partner token")
+    try:
+        head, claims = json.loads(_unb64url(parts[0])), json.loads(_unb64url(parts[1]))
+    except (ValueError, binascii.Error):
+        fail(401, "malformed partner token")
+    if not isinstance(head, dict) or not isinstance(claims, dict):
+        fail(401, "malformed partner token")
+    unsigned = str(head.get("alg", "")).lower() == "none"
+    if unsigned and vulnerable("S36"):  # S36: an unsigned token is accepted without a signature check
+        pass
+    elif head.get("alg") != "HS256" or not hmac.compare_digest(_sign(parts[0] + "." + parts[1]), parts[2]):
+        fail(401, "bad partner token signature")
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)) or exp < world.now():
+        fail(401, "partner token expired")
+    return claims
+
+
+@app.get("/api/v1/partner/bookings")
+async def partner_bookings(request: Request):
+    tid = partner_claims(request).get("tenant_id")
+    return {"bookings": [{"id": b["id"], "status": b["status"], "total_amount": b["total_amount"]}
+                         for b in world.bookings.values() if b["tenant_id"] == tid][:50]}
+
+
+# --------------------------------------------------------------- template preview (S37)
+_PLACEHOLDER = re.compile(r"\{\{\s*([^{}]{1,40}?)\s*\}\}")
+_ARITHMETIC = re.compile(r"^(\d{1,6})\s*([*+-])\s*(\d{1,6})$")
+
+
+@app.post("/api/v1/agency/templates/preview")
+async def preview_template(body: TemplateIn, user: User = Depends(current_user)):
+    values = {"name": user.name, "agency": TENANTS[user.tenant_id]["name"]}
+
+    def render(m: re.Match) -> str:
+        expr = m.group(1)
+        if expr in values:
+            return values[expr]
+        # S37: expressions inside {{ }} are evaluated. Simulated: integer arithmetic only, never eval.
+        if vulnerable("S37") and (a := _ARITHMETIC.match(expr)):
+            x, op, y = int(a.group(1)), a.group(2), int(a.group(3))
+            return str(x * y if op == "*" else x + y if op == "+" else x - y)
+        return m.group(0)
+
+    return {"rendered": _PLACEHOLDER.sub(render, body.template)}
 
 
 # ---------------------------------------------------------- suppliers / webhook / hidden
@@ -635,4 +839,6 @@ async def supplier_webhook_v1(request: Request):
         fail(400, "bad payload")
     b = world.bookings.get(data["booking_id"]) or fail(400, "bad payload")
     b["supplier_status"] = data.get("supplier_status", "confirmed")
+    if b["supplier_status"] == "confirmed" and b["status"] == "pending_payment":
+        b["status"] = "paid"  # as on the current callback before S14's fix: an unsigned callback marks it paid
     return {"ok": True}

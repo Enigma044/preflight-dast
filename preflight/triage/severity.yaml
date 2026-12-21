@@ -18,6 +18,24 @@ base:
   rebook_consistency: critical  # money leaves twice: credited to the new booking and refundable on the old
   balance_floor: critical       # money leaves: the credit line is paid out as cash
   concurrent_refund: critical   # money leaves twice: one refund paid two times
+  recovery_binding: critical    # account takeover: a reset token sets another account's password
+  identity_change_proof: high   # the sign-in address moves without fresh proof (takeover step)
+  session_revocation: high      # a stolen session outlives logout, password change and reset
+  login_hardening: medium       # account enumeration, or unlimited password guessing
+  session_rotation: medium      # session fixation: the elevated session keeps its id
+  reset_token_strength: high    # the next reset token can be predicted
+  reset_token_expiry: medium    # a leaked reset token stays usable
+  account_takeover: critical    # the full chain was proven: someone else signs in to the account
+  sql_injection: critical       # the query can be rewritten by the client
+  ssrf: critical                # the server fetches internal addresses (cloud metadata)
+  unsigned_webhook: critical    # money: a forged callback marks an unpaid booking as paid
+  file_access: high             # stored HTML or a file written outside the upload folder
+  error_leak: medium            # stack traces and internals in error responses
+  rate_limit: low               # hygiene: no visible rate limit on login (informational)
+  anonymous_access: high        # a new endpoint answers without a login
+  open_redirect: medium         # phishing: a trusted link sends the user to another site
+  unsigned_token: critical      # anyone can mint a partner token (alg none)
+  template_injection: high      # the server evaluates text the client sent
   legacy_version_parity: high   # an old API version still answers what the current one refuses
 money_over_inr: 10000           # a per-attempt money impact at or above this raises severity one level
 secret_field_regex: 'secret|jwt|key|token|password|card'   # exposed secrets raise severity one level

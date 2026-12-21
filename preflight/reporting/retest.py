@@ -35,6 +35,7 @@ def retest_ticket(ctx: CheckContext, store: TicketStore, ticket_id: str, version
     if res.violated:
         store.add_history(ticket_id, "reopened", f"still violated on {version}", status="Reopened")
         return "reopened"
+    why = f" ({res.note})" if res.note else ""  # e.g. where a chained check was stopped
     store.add_history(ticket_id, "resolved",
-                      f"invariant holds on {version}; normal flow still passes", status="Resolved")
+                      f"invariant holds on {version}; normal flow still passes{why}", status="Resolved")
     return "resolved"

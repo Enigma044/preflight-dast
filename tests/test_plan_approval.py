@@ -206,6 +206,24 @@ def test_the_budget_holds_across_processes_sharing_the_file(policy, tmp_path):
 
 
 # -- nothing but a person's grant on the chain makes a plan approval count ---------------------------------
+def test_a_person_who_approves_the_moment_the_plan_appears_is_not_lost(rig):
+    """The request goes on the chain before the record can be decided. Filed first and chained after, a person
+    quick enough to approve in between put the grant on the chain before the request, the gateway skipped
+    it, and every request of the plan was held (seen as a flaky e2e test on a loaded machine)."""
+    real = rig.gw.plan_approvals.request
+
+    def quick(binding, actor, **kw):
+        rec = real(binding, actor, **kw)
+        ui(rig).approve(rec["id"], "Priya Shah")  # decided as soon as the record is on disk
+        return rec
+
+    rig.gw.plan_approvals.request = quick
+    pid = ask(rig)["id"]
+    assert send(rig, pid=pid).status == 200 and rig.gw.stats["held"] == 0
+    order = [e["event"] for e in rig.events() if e["data"].get("approval_id") == pid]
+    assert order[:2] == ["plan_approval_requested", "human_decision"]
+
+
 def test_a_status_flipped_on_disk_without_a_grant_on_the_chain_is_not_an_approval(rig):
     rec = ask(rig)
     store = rig.gw.plan_approvals
