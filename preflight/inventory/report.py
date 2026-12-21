@@ -21,7 +21,7 @@ from typing import Any
 import yaml
 
 from preflight.knowledge.inventory import ServiceInventory
-from preflight.recon.api_map import current_version
+from preflight.recon.api_map import current_versions
 from preflight.safety.files import read_file, replace_file
 from preflight.triage.triage import owner_for
 
@@ -120,6 +120,7 @@ def _rec(action: str, reason: str) -> dict[str, str]:
 
 def build(labels: list[Label], ctx: Context) -> dict[str, Any]:
     keys = {lab.endpoint for lab in labels}
+    versions = current_versions(keys)
     probe_hits = {h["template"]: h for h in ctx.probe.get("hits", [])}
     rows = []
     for lab in labels:
@@ -128,7 +129,7 @@ def build(labels: list[Label], ctx: Context) -> dict[str, Any]:
         anon = _anonymous(lab.endpoint, node, probe_hits)
         seen = ctx.fields_seen.get(lab.endpoint, {})
         sensitive = field_classes(_fields(lab.endpoint, ctx))
-        current = current_version(lab.endpoint, keys)
+        current = versions[lab.endpoint]
         checks = [c for c in ctx.checks if c["method"] == method and c["endpoint"] == path]
         diffs = _differences(lab.endpoint, current, ctx, probe_hits) if current else []
         rows.append({

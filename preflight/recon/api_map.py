@@ -121,6 +121,37 @@ def current_version(key: str, keys: set[str]) -> str | None:
     return None
 
 
+def current_versions(keys: set[str] | list[str]) -> dict[str, str | None]:
+    """``current_version`` of every key at once. Keys are grouped by what they share apart from their first
+    version segment, so this costs about one pass over the keys instead of one pass per key."""
+    groups: dict[tuple[str, int, int, tuple[str, ...]], list[tuple[int, str]]] = {}
+    first: dict[str, tuple[int, int] | None] = {}  # key -> (index of its first version segment, version)
+    for key in keys:
+        method, path = key.split(" ", 1)
+        segs = path.split("/")
+        i = next((j for j, s in enumerate(segs) if _VERSION.match(s)), None)
+        first[key] = None if i is None else (i, int(_VERSION.match(segs[i])[1]))
+        if i is not None:
+            groups.setdefault((method, len(segs), i, tuple(segs[:i] + segs[i + 1:])), []).append(
+                (first[key][1], key))
+    out: dict[str, str | None] = {}
+    for key, where in first.items():
+        if where is None:
+            out[key] = None
+            continue
+        i, version = where
+        method, path = key.split(" ", 1)
+        segs = path.split("/")
+        newer = [(n, other) for n, other in groups[(method, len(segs), i, tuple(segs[:i] + segs[i + 1:]))]
+                 if n > version]
+        if newer:
+            out[key] = max(newer)[1]
+            continue
+        bare = f"{method} {'/'.join(segs[:i] + segs[i + 1:]) or '/'}"
+        out[key] = bare if i == len(segs) - 1 and bare in keys else None
+    return out
+
+
 @dataclass
 class Endpoint:
     method: str

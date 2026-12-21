@@ -26,7 +26,7 @@ from typing import Any
 from preflight.discovery.invariant_schema import CATALOGUE
 from preflight.execution.oracle import Account
 from preflight.inventory.classifier import Label
-from preflight.recon.api_map import ApiMap, current_version, looks_like_id, path_params
+from preflight.recon.api_map import ApiMap, current_versions, looks_like_id, path_params
 from preflight.recon.crawler import CrawlReport
 from preflight.recon.har_parser import Step
 from preflight.recon.introspect import IntrospectionReport
@@ -80,6 +80,10 @@ class _Builder:
         self.basis: dict[tuple[str, str], set[str]] = {}  # (endpoint, role) -> har | crawl
         self.denied: dict[str, dict[str, int]] = {}
         self.body_types: dict[str, dict[str, set[str]]] = {}  # endpoint -> field -> types seen
+        self.ok_steps: dict[str, list[Step]] = {}  # endpoint -> its recorded steps that succeeded, in order
+        for s in ev.steps:
+            if s.status < 400:
+                self.ok_steps.setdefault(_ep(s.method, s.template), []).append(s)
 
     # -- endpoints ---------------------------------------------------------------------------
     def collect(self) -> None:
@@ -118,7 +122,7 @@ class _Builder:
     def endpoints(self) -> None:
         labels = {x.endpoint: x for x in self.ev.labels}
         declared = {r.key: r.name for r in self.ev.routes or ()}
-        keys = set(self.sources)
+        newer = current_versions(set(self.sources))
         for key in sorted(self.sources):
             method, path = key.split(" ", 1)
             src = self.sources[key]
@@ -142,7 +146,7 @@ class _Builder:
                 allowed_methods=list(intro.allowed_methods(path) or ()) or None if intro else None,
                 exists=intro.exists(path) if intro else None,
                 agent_forbidden=any(p.search(path) for p in ceiling.FORBIDDEN_TARGET_PATHS),
-                newer_version=current_version(key, keys), present=True)
+                newer_version=newer[key], present=True)
             self.g.edge(nid, "requires", self.g.node(
                 "auth", {True: "session", False: "none", None: "unknown"}[needs]), basis=basis)
             self._params(nid, path, e)
@@ -162,7 +166,7 @@ class _Builder:
             return True, "anonymous_probe", False, status
         if status is not None and 200 <= status < 300:
             return False, "anonymous_probe", True, status
-        ok = [s for s in self.ev.steps if _ep(s.method, s.template) == key and s.status < 400]
+        ok = self.ok_steps.get(key, [])
         if ok:
             return all(s.has_auth for s in ok), "har", None, status
         return None, None, None, status
@@ -239,10 +243,10 @@ class _Builder:
 
     def _link(self, first: list[str], second: list[str]) -> tuple[bool, list[str]]:
         """Was ``second`` seen after ``first`` in the recorded journeys, and which values flowed?"""
-        first_keys = {k.removeprefix("endpoint:") for k in first}
-        second_keys = {k.removeprefix("endpoint:") for k in second}
-        a = [s for s in self.ev.steps if _ep(s.method, s.template) in first_keys and s.status < 400]
-        b = [s for s in self.ev.steps if _ep(s.method, s.template) in second_keys and s.status < 400]
+        a = sorted((s for k in first for s in self.ok_steps.get(k.removeprefix("endpoint:"), ())),
+                   key=lambda s: s.idx)
+        b = sorted((s for k in second for s in self.ok_steps.get(k.removeprefix("endpoint:"), ())),
+                   key=lambda s: s.idx)
         seen = any(x.idx < y.idx for x in a for y in b)
         links: set[str] = set()
         for x in a:
