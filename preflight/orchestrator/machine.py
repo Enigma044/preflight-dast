@@ -17,7 +17,7 @@ from preflight.discovery.invariant_schema import CheckPlan, base_id
 from preflight.discovery.invariants import propose_invariants
 from preflight.discovery.rulebook import Rulebook
 from preflight.discovery.rules import propose_from_graph
-from preflight.execution.client import ApiClient, DeployPending, Inconclusive
+from preflight.execution.client import APPROVAL_POLL_S, ApiClient, DeployPending, Inconclusive
 from preflight.execution.flow import Flow
 from preflight.execution.oracle import CheckContext
 from preflight.execution.personas import PersonaPool
@@ -484,7 +484,7 @@ class Orchestrator:
                 self._to("AWAITING_CONFIRM", f"{len(self.rulebook.awaiting_confirmation())} proposals still "
                                              "wait for a person; going ahead with the confirmed checks")
                 break
-            time.sleep(0.2)
+            time.sleep(APPROVAL_POLL_S)
         self.rs.set(invariants=self._invariant_rows())
 
     def _run_checks(self, plans: list[CheckPlan], phase: str) -> set[str]:

@@ -22,6 +22,9 @@ from preflight.safety.gateway import ApprovalRequired, Gateway, GatewayError
 from preflight.safety.redaction import redact_json, redact_text, redact_url
 
 APPROVAL_ROUNDS = 2  # human decisions one call may wait for: the first, and one re-filed approval
+# How often a wait for a human decision looks at the approval queue (a small file read). A human decides
+# in seconds; at 0.2 s the polling alone added a tenth of a second on average to every approved request.
+APPROVAL_POLL_S = 0.05
 
 
 class Inconclusive(Exception):
@@ -163,7 +166,7 @@ class ApiClient:
                 self.gw.audit.append("approval_denied", approval_id=approval_id, denied_by=rec["decided_by"],
                                      reason=rec.get("reason", ""), plan=rec["binding"]["plan"])
                 raise Inconclusive(f"plan approval {approval_id} denied: {rec.get('reason', '')}")
-            self._sleep(0.2)
+            self._sleep(APPROVAL_POLL_S)
         raise Inconclusive(f"plan approval {approval_id} not decided within {self.approval_wait_s:.0f}s")
 
     def _wait(self, approval_id: str, label: str) -> str:
@@ -179,5 +182,5 @@ class ApiClient:
                 self.gw.audit.append("approval_denied", approval_id=approval_id, denied_by=rec["decided_by"],
                                      reason=rec.get("reason", ""))
                 raise Inconclusive(f"approval {approval_id} denied: {rec.get('reason', '')}")
-            self._sleep(0.2)
+            self._sleep(APPROVAL_POLL_S)
         raise Inconclusive(f"approval {approval_id} not decided within {self.approval_wait_s:.0f}s")
