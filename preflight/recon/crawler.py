@@ -22,7 +22,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from preflight.execution.client import ApiClient, Inconclusive
+from preflight.execution.client import ApiClient, DeployPending, Inconclusive
 from preflight.execution.oracle import Account
 from preflight.safety import ceiling
 
@@ -48,6 +48,15 @@ class CrawlReport:
     personas: dict[str, dict[str, str]] = field(default_factory=dict)  # name -> role, tenant, tenant_id
     notes: list[str] = field(default_factory=list)
     requests: int = 0
+    done: list[str] = field(default_factory=list)  # personas whose crawl finished, in order
+
+    def _mark(self) -> tuple[int, int, int, dict[str, dict[str, str]]]:
+        return len(self.visits), len(self.notes), self.requests, dict(self.personas)
+
+    def _rewind(self, mark: tuple[int, int, int, dict[str, dict[str, str]]]) -> None:
+        """Forget a persona's unfinished crawl, so carrying on later starts that persona afresh."""
+        del self.visits[mark[0]:], self.notes[mark[1]:]
+        self.requests, self.personas = mark[2], mark[3]
 
 
 def _strings(obj: Any, key: str = "") -> Iterable[tuple[str, str]]:
@@ -79,8 +88,12 @@ def _fill(template: str, ids: dict[str, list[str]], by_key: dict[str, list[str]]
 
 
 def crawl(client: ApiClient, accounts: list[Account], amap: ApiMap, max_requests_per_persona: int,
-          max_ids_per_template: int) -> CrawlReport:
-    report = CrawlReport()
+          max_ids_per_template: int, resume: CrawlReport | None = None) -> CrawlReport:
+    """Crawl as each persona. With ``resume`` (the report of a crawl a deploy interrupted, on the same API
+    map), the personas it finished are kept and the crawl carries on with the next one. When the client
+    raises DeployPending, the unfinished persona is forgotten and the report so far rides on the exception
+    as ``partial``."""
+    report = resume or CrawlReport()
     login = next((e for e in sorted(amap.endpoints.values(), key=lambda e: e.key)
                   if e.method == "POST" and e.path.endswith("/auth/login")), None)
     if login is None:
@@ -96,8 +109,17 @@ def crawl(client: ApiClient, accounts: list[Account], amap: ApiMap, max_requests
     shapes = {e.path: {p: {id_shape(x) for x in e.examples.get(p, ())} for p in path_params(e.path)}
               for e in reads}
     for acct in sorted(accounts, key=lambda a: a.name):
-        _crawl_one(client, acct, login.path, groups, shapes, report, max_requests_per_persona,
-                   max_ids_per_template)
+        if acct.name in report.done:
+            continue
+        mark = report._mark()
+        try:
+            _crawl_one(client, acct, login.path, groups, shapes, report, max_requests_per_persona,
+                       max_ids_per_template)
+        except DeployPending as stop:
+            report._rewind(mark)
+            stop.partial = report
+            raise
+        report.done.append(acct.name)
     return report
 
 

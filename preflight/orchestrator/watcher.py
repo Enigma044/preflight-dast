@@ -23,13 +23,21 @@ class Snapshot:
         return other is None or (self.version, self.bundle) != (other.version, other.bundle)
 
 
-def poll(client: ApiClient) -> Snapshot:
-    """Read the deployed version and hash the front-end bundle(s). Two GETs through the gateway."""
+def version(client: ApiClient) -> str:
+    """The deployed version: one cheap GET through the gateway."""
     ver = client.call("GET", "/_version", label="watch: version")
-    if not ver.ok or not ver.json():
+    data = ver.json() if ver.ok else None
+    if not isinstance(data, dict) or "version" not in data:
         raise Inconclusive(f"version endpoint returned HTTP {ver.status}")
+    return str(data["version"])
+
+
+def poll(client: ApiClient) -> Snapshot:
+    """Read the deployed version and hash the front-end bundle(s): the version, the index and each bundle,
+    through the gateway."""
+    ver = version(client)
     page = client.call("GET", "/", label="watch: index")
     js = ""
     for src in _SCRIPT.findall(page.raw):
         js += client.call("GET", src, label=f"watch: {src}").raw
-    return Snapshot(str(ver.json()["version"]), bundle_hash(js), api_calls(js))
+    return Snapshot(ver, bundle_hash(js), api_calls(js))

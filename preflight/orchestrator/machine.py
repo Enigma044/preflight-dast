@@ -17,7 +17,7 @@ from preflight.discovery.invariant_schema import CheckPlan, base_id
 from preflight.discovery.invariants import propose_invariants
 from preflight.discovery.rulebook import Rulebook
 from preflight.discovery.rules import propose_from_graph
-from preflight.execution.client import ApiClient
+from preflight.execution.client import ApiClient, DeployPending, Inconclusive
 from preflight.execution.flow import Flow
 from preflight.execution.oracle import CheckContext
 from preflight.execution.personas import PersonaPool
@@ -88,6 +88,7 @@ class Orchestrator:
         self.checkpoint = cfg.out_dir / "orchestrator.json"
         self.checks: dict[str, Any] = {}
         self.milestones: dict[str, dict[str, float]] = {}  # version -> milestone -> wall-clock time
+        self._yield_check: tuple[float | None, float] = (None, 0.0)  # events mtime, last version poll
         self.state = "IDLE"
         self._restore()
 
@@ -407,18 +408,43 @@ class Orchestrator:
         self.rs.set(plan=report["summary"])
 
     def _active_discovery(self) -> None:
-        """Read-only role crawl and route introspection, after the checks so proofs are not delayed."""
+        """Read-only role crawl and route introspection, after the checks so proofs are not delayed. A new
+        deploy is never kept waiting by it: between requests it checks for one and yields (see
+        ``_deploy_pending``); the next deploy's discovery carries on from where it stopped."""
         if self.knowledge.active_due():
             self._to("MAPPING", "discovering per role: crawling as each persona and introspecting routes "
                                 "(GET and OPTIONS only)")
             assert self.recon is not None and self.snapshot is not None
             self._to("MAPPING", "inventory discovery: probing guessed older versions and fetching the old "
                                 "bundles the archive names (GET only, budgeted)")
-            self.inventory.active(self.recon.amap, self.snapshot.version)
-            self.recon.labels = self.inventory.classify(self.recon.amap)  # with what the probe found
-            self._update_knowledge(active=True)
+            self._yield_check = (self.events.mtime(), 0.0)
+            try:
+                with self.client.yielding(self._deploy_pending):
+                    self.inventory.active(self.recon.amap, self.snapshot.version)
+                    self.recon.labels = self.inventory.classify(self.recon.amap)  # with what the probe found
+                    self._update_knowledge(active=True)
+            except DeployPending as stop:
+                self.gw.audit.append("agent_action", action="discovery_paused", reason=str(stop))
+                self._to("MAPPING", f"active discovery paused: {stop}; it carries on after that deploy's "
+                                    "checks")
+                self._write_inventory()
         else:
             self._write_inventory()  # the check verdicts of this deploy go into the report
+
+    def _deploy_pending(self) -> str | None:
+        """Asked before each discovery request: has a new deploy arrived? A deploy event (the webhook) says
+        so for free; otherwise the version is polled, at most every half poll interval (one cheap GET)."""
+        seen, polled = self._yield_check
+        if self.events.mtime() != seen:
+            return "a deploy event arrived"
+        if time.monotonic() - polled < min(0.5, self.cfg.poll_s):
+            return None
+        self._yield_check = (seen, time.monotonic())
+        try:
+            live = watcher.version(self.client)
+        except Inconclusive:
+            return None  # cannot tell now: carry on and ask again later
+        return f"deploy {live} detected" if self.snapshot and live != self.snapshot.version else None
 
     def _write_inventory(self) -> None:
         """out/inventory.json, out/inventory.md and out/openapi.json. Best effort: never ends the cycle."""

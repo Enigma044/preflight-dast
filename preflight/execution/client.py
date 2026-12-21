@@ -28,6 +28,10 @@ class Inconclusive(Exception):
     """The check could not run to a verdict (setup failed, approval denied or timed out)."""
 
 
+class DeployPending(Exception):  # noqa: N818 - it is a signal, not an error
+    """A new deploy is waiting. Discovery stops before its next request and yields to it."""
+
+
 @dataclass
 class Exchange:
     label: str
@@ -70,11 +74,14 @@ class ApiClient:
         self.plan_approvals = plan_approvals
         self._plan: str | None = None  # the check plan the calls belong to
         self._plan_approval: str | None = None  # the granted plan approval they may ask to be covered by
+        self._pending: Callable[[], str | None] | None = None  # see ``yielding``
 
     def call(self, method: str, path: str, *, token: str | None = None, json: Any = None,
              params: dict[str, Any] | None = None, label: str = "", actor: str = "",
              purpose: str = "", headers: dict[str, str] | None = None) -> Exchange:
         """``headers``: extra request headers (a mailbox key, a partner token); ``token`` wins over them."""
+        if self._pending is not None:
+            self._yield_if_pending()
         url = self.base + path
         headers = {**(headers or {}), **({"Authorization": f"Bearer {token}"} if token else {})}
         purpose = f"{purpose}: {label}" if purpose and label and purpose != label else purpose or label
@@ -98,6 +105,27 @@ class ApiClient:
                 raise Inconclusive(str(exc)) from exc
         return Exchange(label, actor, method.upper(), path, url, resp.status, json,
                         approval_id, resp.text, {k.lower(): v for k, v in resp.headers.items()})
+
+    @contextlib.contextmanager
+    def yielding(self, pending: Callable[[], str | None]) -> Iterator[None]:
+        """Inside, each call first asks ``pending`` whether a new deploy is waiting; when it names one, the
+        call raises DeployPending instead of sending. Discovery runs inside this, so a deploy is never
+        blocked by it. ``pending`` may itself call the target (a cheap version poll): those calls are not
+        checked again."""
+        outer, self._pending = self._pending, pending
+        try:
+            yield
+        finally:
+            self._pending = outer
+
+    def _yield_if_pending(self) -> None:
+        pending, self._pending = self._pending, None  # the check may send a request of its own
+        try:
+            why = pending()
+        finally:
+            self._pending = pending
+        if why:
+            raise DeployPending(why)
 
     @contextlib.contextmanager
     def under_plan(self, plan: str, request: dict[str, Any] | None = None,

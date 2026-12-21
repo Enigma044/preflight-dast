@@ -16,7 +16,7 @@ import json
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from preflight.execution.client import ApiClient
+from preflight.execution.client import ApiClient, DeployPending
 from preflight.inventory import report as inventory_report
 from preflight.inventory.bundles import BundleHistory
 from preflight.inventory.classifier import Inputs, Label, classify
@@ -51,7 +51,7 @@ T = TypeVar("T")
 def _safely(what: str, notes: list[str], fn: Callable[..., T], *args: Any) -> T | None:
     try:
         return fn(*args)
-    except KillSwitchEngaged:
+    except (KillSwitchEngaged, DeployPending):
         raise
     except Exception as exc:  # inventory inputs are best effort; they must never end the deploy cycle
         notes.append(f"{what} not used: {type(exc).__name__}: {exc}"[:300])
