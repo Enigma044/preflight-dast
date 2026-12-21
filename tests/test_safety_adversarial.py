@@ -174,9 +174,9 @@ def test_a_missing_or_invalid_policy_file_stops_the_gateway(policy, tmp_path, na
     ("reserved_actions.yaml", "  - name: refund\n", "  - name: refund\n    pathregex: x\n"),
     ("scope.yaml", "allowed_hosts:\n  - 127.0.0.1\n  - localhost\n", "allowed_hosts: []\n"),
     ("scope.yaml", "allowed_ports:\n  - 8000\n", "allowed_ports: []\n"),
-    ("limits.yaml", "  requests_per_second: 5\n", "  requests_per_secnd: 5\n"),  # a typo, default used
+    ("limits.yaml", "  requests_per_second: 6", "  requests_per_secnd: 6"),  # a typo, default used
     ("limits.yaml", "rate_limit:\n", "rate_limits:\n"),
-    ("limits.yaml", "rate_limit:\n  requests_per_second: 5\n", "rate_limit: fast\n  requests: 5\n"),
+    ("limits.yaml", "rate_limit:\n  requests_per_second: 6", "rate_limit: fast\n  requests: 6"),
 ])
 def test_a_wrong_or_misspelt_policy_setting_stops_the_gateway(policy, tmp_path, name, old, new):
     edit(policy / name, (old, new))

@@ -467,7 +467,7 @@ def inv25_concurrent_refund(ctx: CheckContext, plan: CheckPlan, with_control: bo
             return _res(plan, False, False, [], "a repeated refund is not refused even one after the other "
                         "(see no_double_refund), so a race cannot be told apart", control=proof)
     req = ctx.flow.request_for(ctx.flow.prepare(idx, purpose=plan.invariant_id), idx)
-    # The gateway's rate limit spaces requests 1/rps apart once its burst is spent (0.2 s at 5/s), which is
+    # The gateway's rate limit spaces requests 1/rps apart once its burst is spent (0.17 s at 6/s), which is
     # wider than a race window. Wait until it has a token for each copy, so both leave together and both
     # are still counted against the limit.
     rps = float(getattr(getattr(ctx.client.gw, "limits", None), "rps", 0) or 0)

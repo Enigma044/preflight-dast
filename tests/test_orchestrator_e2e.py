@@ -63,7 +63,7 @@ def rig(tmp_path):
     pol.mkdir()
     for name in ("scope.yaml", "limits.yaml", "reserved_actions.yaml"):
         t = (SAFETY / name).read_text()
-        t = re.sub(r"- 8000", f"- {port}", t).replace("requests_per_second: 5", "requests_per_second: 500")
+        t = re.sub(r"- 8000", f"- {port}", t).replace("requests_per_second: 6", "requests_per_second: 500")
         (pol / name).write_text(t.replace("burst: 10", "burst: 500"))
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
     th = threading.Thread(target=server.run, daemon=True)

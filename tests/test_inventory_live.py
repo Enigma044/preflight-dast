@@ -44,7 +44,7 @@ def inventory(tmp_path_factory, api_map_dict):
     port = free_port()
     for name in ("scope.yaml", "limits.yaml", "reserved_actions.yaml"):
         text = re.sub(r"- 8000", f"- {port}", (SAFETY / name).read_text())
-        text = text.replace("requests_per_second: 5", "requests_per_second: 500")
+        text = text.replace("requests_per_second: 6", "requests_per_second: 500")
         (d / name).write_text(text.replace("burst: 10", "burst: 500"))
     srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
     th = threading.Thread(target=srv.run, daemon=True)

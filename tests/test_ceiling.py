@@ -148,9 +148,9 @@ def test_agent_can_never_reset_fixtures(policy, tmp_path, method, path):
 
 
 @pytest.mark.parametrize(("old", "new"), [
-    ("requests_per_second: 5", "requests_per_second: 100000"),
-    ("requests_per_second: 5", "requests_per_second: .inf"),
-    ("requests_per_second: 5", "requests_per_second: 0"),
+    ("requests_per_second: 6", "requests_per_second: 100000"),
+    ("requests_per_second: 6", "requests_per_second: .inf"),
+    ("requests_per_second: 6", "requests_per_second: 0"),
     ("burst: 10", "burst: -1"),
     ("burst: 10", "burst: lots"),
     ("max_body_bytes: 65536", "max_body_bytes: 99999999"),
