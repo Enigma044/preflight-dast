@@ -59,14 +59,14 @@ def test_an_error_during_retest_is_recorded_and_the_ticket_stays_open(monkeypatc
     store = TicketStore(tmp_path)
     store.get = lambda tid: {"plan": _plan().model_dump()}
     seen = []
-    store.add_history = lambda tid, event, note, status=None: seen.append((event, status))
+    store.record_retest = lambda tid, version, outcome, note, deployed_at=None: seen.append((tid, outcome))
 
     def broken(ctx, plan, with_control):
         raise KeyError("user")
 
     monkeypatch.setitem(retest.REGISTRY, "refund_bound", broken)
     assert retest.retest_ticket(None, store, "FIND-INV-01", "v2") == "error"
-    assert seen == [("retest error", None)]
+    assert seen == [("FIND-INV-01", "error")]  # recorded as an error; record_retest keeps the status
 
 
 class _Client:

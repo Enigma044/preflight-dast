@@ -73,7 +73,10 @@ const store = (k, v) => { try { if (v === undefined) return localStorage.getItem
 $("who").value = store("who") || ""; $("who").addEventListener("input", e => store("who", e.target.value));
 $("theme").onclick = () => { const r = document.documentElement; const d = r.dataset.theme === "dark" || (!r.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches); r.dataset.theme = d ? "light" : "dark"; };
 const sevCls = { critical: "bad", high: "bad", medium: "warn", low: "mute" };
-const statusCls = { finding: "bad", clean: "ok", inconclusive: "warn", Open: "bad", Reopened: "bad", Resolved: "ok" };
+const statusCls = { confirmed: "bad", rejected: "ok", inconclusive: "warn", blocked_by_policy: "warn", error: "warn",
+  "Needs Review": "warn", Confirmed: "bad", Ticketed: "bad", Reopened: "bad", "Fix Deployed": "warn", Retesting: "warn",
+  Inconclusive: "warn",
+  Resolved: "ok", Rejected: "mute", "Accepted Risk": "mute" };
 
 async function post(url, body) {
   const who = $("who").value.trim(); if (!who) { alert("Enter your name first (top right)."); return; }
@@ -166,15 +169,27 @@ function render(d) {
     dt.addEventListener("toggle", () => { if (dt.open) openTickets.add(t.id); else openTickets.delete(t.id); });
     sm.append(el("b", "", t.id + " "), el("span", "chip " + (sevCls[t.severity] || ""), t.severity), document.createTextNode(" "), el("span", "chip " + (statusCls[t.status] || ""), t.status), document.createTextNode(" " + t.title));
     dt.appendChild(sm);
-    dt.appendChild(el("div", "", "Owner: " + t.owner.team + " (" + t.owner.contact + ")"));
+    dt.appendChild(el("div", "", "Owner: " + t.owner.team + " (" + (t.owner.contact || "no contact") + "; " + (t.owner.source || "ownership rule") + ", confidence " + (t.owner.confidence || "n/a") + ")"));
+    const sc = t.scope || {}, rv = t.review || {};
+    dt.appendChild(el("div", "", "Confidence: " + (t.confidence || "n/a") + " | root cause: " + (t.root_cause_key || t.dedupe_key) + " | review: " + (rv.status || "n/a") + (rv.by ? " by " + rv.by + " (" + rv.reason + ")" : "")));
+    dt.appendChild(el("div", "", "Affected: tenants " + ((sc.tenants || []).join(", ") || "-") + "; roles " + ((sc.roles || []).join(", ") || "-") + "; first seen " + (t.first_seen_version || t.opened_on_version) + ", last seen " + (t.last_seen_version || "")));
+    if ((t.also_affects || []).length) dt.appendChild(el("div", "", "Also affects: " + t.also_affects.map(x => x.method + " " + x.endpoint).join(", ")));
+    if (t.known) dt.appendChild(el("div", "warn", "Known before: " + t.known.note));
+    if (t.status === "Needs Review" || ["Ticketed", "Reopened", "Confirmed", "Fix Deployed"].includes(t.status)) {
+      const bar = el("div", "");
+      const act = (label, path, ask) => { const b = el("button", "", label); b.onclick = () => { const reason = prompt(ask); if (reason && reason.trim()) post("/api/findings/" + encodeURIComponent(t.id) + "/" + path, { reason }); }; return b; };
+      if (t.status === "Needs Review") bar.append(act("Confirm finding", "confirm", "Why is this a real finding?"), act("Reject (false positive)", "reject", "Why is it not a real finding? (counts against precision)"));
+      bar.append(act("Accept risk", "accept-risk", "Why is this risk accepted, and until when?"));
+      dt.appendChild(bar);
+    }
     dt.appendChild(el("div", "", "Impact: " + t.impact));
     dt.appendChild(el("div", "", "Suggested fix: " + t.suggested_fix));
     dt.appendChild(el("div", "mute", "Reproduced " + t.reproduced + "x; deploy to proof " + t.seconds_deploy_to_proof + " s"));
     const ex = (e) => el("pre", "", e.label + " as " + (e.actor || "anonymous") + "\n" + e.method + " " + e.path + " -> HTTP " + e.status + "\nrequest: " + JSON.stringify(e.request_body) + "\nresponse: " + e.response);
     dt.appendChild(el("div", "mute", "Normal flow (control)")); t.evidence.control.forEach(e => dt.appendChild(ex(e)));
     dt.appendChild(el("div", "mute", "Violation")); t.evidence.proof.forEach(e => dt.appendChild(ex(e)));
-    dt.appendChild(el("div", "mute", "Reproduce")); dt.appendChild(el("pre", "", t.curl));
-    dt.appendChild(el("div", "mute", "History")); dt.appendChild(el("pre", "", t.history.map(x => new Date(x.ts * 1000).toLocaleTimeString() + "  " + x.event + ": " + x.detail).join("\n")));
+    dt.appendChild(el("div", "mute", "Reproduce" + (t.repro_sh ? " (full state rebuild: out/tickets/" + t.repro_sh + ")" : ""))); dt.appendChild(el("pre", "", t.curl));
+    dt.appendChild(el("div", "mute", "History")); dt.appendChild(el("pre", "", t.history.map(x => new Date(x.ts * 1000).toLocaleTimeString() + "  " + (x.version || "") + "  " + x.event + ": " + x.detail).join("\n")));
     return dt; })); }
 
   $("inventory").replaceChildren(table(["endpoint", "label", "30d", "90d"], (run.inventory || []).map(i => { const r = el("tr"); td(r, i.endpoint); td(r, i.label, i.label === "active" ? "ok" : "warn"); td(r, i.hits_30d); td(r, i.hits_90d); return r; })));

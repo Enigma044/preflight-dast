@@ -40,3 +40,11 @@ base:
 money_over_inr: 10000           # a per-attempt money impact at or above this raises severity one level
 secret_field_regex: 'secret|jwt|key|token|password|card'   # exposed secrets raise severity one level
 assumed_exploits_per_day: 10    # used only to illustrate daily exposure; labelled as an assumption
+pii_field_regex: 'passport|card|phone|mobile|email|address'  # passport, card or contact details: raises one level
+# Kinds that are about anonymous access already: "reachable with no login" is a reason, not a raise.
+anonymous_kinds: [anonymous_access, legacy_version_parity, unsigned_webhook, unsigned_token, open_redirect,
+                  login_hardening, rate_limit, reset_token_strength, reset_token_expiry, recovery_binding]
+# Kinds whose violation is inferred from responses (a missing header, token arithmetic, two answers that
+# differ) rather than seen in stored state: their confidence is medium.
+inferred_kinds: [rate_limit, reset_token_strength, login_hardening]
+review_from: high  # findings at or above this severity wait for a named human before they are ticketed

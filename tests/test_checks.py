@@ -14,7 +14,7 @@ from preflight.discovery.invariant_schema import CheckPlan
 from preflight.discovery.invariants import propose_invariants
 from preflight.discovery.rulebook import Rulebook
 from preflight.execution import verifier
-from preflight.execution.client import ApiClient, Inconclusive
+from preflight.execution.client import ApiClient, Blocked, Inconclusive
 from preflight.execution.flow import Flow
 from preflight.execution.oracle import Account, CheckContext, CheckResult
 from preflight.execution.verifier import verify
@@ -32,8 +32,8 @@ REC = Path(__file__).resolve().parent.parent / "demo" / "recordings"
 # what each check must conclude on the vulnerable build (spec variations, unmodified). INV-06 on refunds
 # leaves out one prerequisite at a time, so "refund without cancel" (S11) is found; leaving out pay is
 # still refused ("nothing was paid"), in both builds.
-VULNERABLE = {"INV-01": "finding", "INV-02": "finding", "INV-03": "finding", "INV-04": "clean",
-              "INV-05": "finding", "INV-06": "finding", "INV-07": "clean", "INV-08": "finding"}
+VULNERABLE = {"INV-01": "confirmed", "INV-02": "confirmed", "INV-03": "confirmed", "INV-04": "rejected",
+              "INV-05": "confirmed", "INV-06": "confirmed", "INV-07": "rejected", "INV-08": "confirmed"}
 
 # Instances the knowledge.yaml rules add with no LLM (the same plans the rule proposer emits, see
 # test_knowledge_graph.py::test_rules_turn_the_new_kinds_into_instances), with the planted switch each finds.
@@ -55,7 +55,7 @@ RULE_PLANS = {
 # Issue 8: the old version that still answers a read with no credentials, which the current one refuses (S16)
 RULE_PLANS["INV-17@GET /api/v0/bookings/{booking_id}"] = (
     "legacy_version_parity", "GET", "/api/v0/bookings/{booking_id}", {}, "S16")
-VULNERABLE.update({inv: "finding" for inv in RULE_PLANS})
+VULNERABLE.update({inv: "confirmed" for inv in RULE_PLANS})
 SWITCH = {inv: spec[4] for inv, spec in RULE_PLANS.items()} | {"INV-06": "S11"}
 
 
@@ -126,7 +126,7 @@ def test_vulnerable_build(harness, inv):
     deploy(base, "vulnerable")
     v = verify(ctx, plans[inv])
     assert v.status == VULNERABLE[inv], (inv, v.status, v.reason)
-    if v.status == "finding":
+    if v.status == "confirmed":
         f = v.finding
         assert f.reproduced == 2 and f.control and f.proof and f.curl.startswith("curl ")
         assert "Bearer eyJ" not in json.dumps(f.to_dict())  # no secrets in evidence
@@ -137,7 +137,7 @@ def test_fixed_build_is_clean(harness, inv):
     base, ctx, plans, gw = harness
     deploy(base, "fixed")
     v = verify(ctx, plans[inv])
-    assert v.status == "clean", (inv, v.status, v.reason)
+    assert v.status == "rejected", (inv, v.status, v.reason)
 
 
 @pytest.mark.parametrize("inv", sorted(SWITCH))
@@ -147,7 +147,7 @@ def test_each_check_finds_its_own_switch_and_nothing_else(harness, inv):
     base, ctx, plans, gw = harness
     deploy(base, "vulnerable", patched=[SWITCH[inv]])
     v = verify(ctx, plans[inv])
-    assert v.status == "clean", (inv, v.status, v.reason)
+    assert v.status == "rejected", (inv, v.status, v.reason)
 
 
 def test_a_role_escalation_is_given_back_right_after_the_proof(harness):
@@ -157,7 +157,7 @@ def test_a_role_escalation_is_given_back_right_after_the_proof(harness):
     deploy(base, "vulnerable")
     before = {u.id: u.role for u in world.users.values()}
     v = verify(ctx, plans["INV-18@PATCH /api/v1/users/{user_id}"])
-    assert v.status == "finding" and v.finding.impact["restored"] is True
+    assert v.status == "confirmed" and v.finding.impact["restored"] is True
     assert {u.id: u.role for u in world.users.values()} == before  # no access kept
     labels = [e["label"] for e in v.finding.proof]
     assert all("variation: set your own role" in x for x in labels)
@@ -230,12 +230,15 @@ def _ex(label="v"):
     "results,status",
     [
         ([CheckResult("INV-01", True, False, [_ex()])], "inconclusive"),  # control failed
-        ([CheckResult("INV-01", False, True, [_ex()])], "clean"),
+        ([CheckResult("INV-01", False, True, [_ex()])], "rejected"),
         ([CheckResult("INV-01", True, True, [_ex()]), CheckResult("INV-01", False, None, [_ex()])],
          "inconclusive"),  # did not reproduce
         ([Inconclusive("setup failed")], "inconclusive"),
+        ([Blocked("plan approval apr-1 denied: not today")], "blocked_by_policy"),
+        ([CheckResult("INV-01", True, True, [_ex()], control=[_ex("c")]), Blocked("path is out of scope")],
+         "blocked_by_policy"),  # stopped by policy before the second trial: never a finding
         ([CheckResult("INV-01", True, True, [_ex()], control=[_ex("c")]),
-          CheckResult("INV-01", True, None, [_ex()])], "finding"),
+          CheckResult("INV-01", True, None, [_ex()])], "confirmed"),
     ],
 )
 def test_verifier_needs_two_violations_and_a_passing_control(monkeypatch, results, status):
@@ -291,7 +294,7 @@ def test_the_race_is_found_when_only_the_race_is_planted(plan_approved):
     deploy(base, "vulnerable", patched=["S09"])  # one-after-the-other repeats are refused; the race is live
     held = gw.stats["held"]
     v = verify(ctx, race)
-    assert v.status == "finding", v.reason
+    assert v.status == "confirmed", v.reason
     assert v.finding.impact["payouts"] == 2 and len(v.finding.proof) == 4  # both copies, both trials
     assert len(_together(gw)) == 4  # exactly 2 copies per trial, never more
     assert gw.stats["held"] == held  # both copies were covered by the one plan approval
@@ -305,7 +308,7 @@ def test_the_race_check_is_clean_without_the_race(plan_approved, patched):
     else:
         deploy(base, "vulnerable", patched=patched)
     v = verify(ctx, race)
-    assert v.status == "clean", v.reason
+    assert v.status == "rejected", v.reason
 
 
 def test_the_race_is_not_claimed_when_repeats_are_already_paid(plan_approved):
@@ -358,7 +361,7 @@ def test_the_race_is_found_at_the_real_rate_limit(live, api_map_dict, tmp_path):
         race = CheckPlan(invariant_id=RACE, check="concurrent_refund", method="POST",
                          endpoint="/api/v1/bookings/{booking_id}/refunds")
         v = verify(ctx, race)
-        assert v.status == "finding", v.reason
+        assert v.status == "confirmed", v.reason
         ts = [e["ts"] for e in map(json.loads, gw.audit.path.read_text().splitlines())
               if e["event"] == "request" and "sent together" in e["data"].get("purpose", "")]
         pairs = list(zip(ts[::2], ts[1::2], strict=True))

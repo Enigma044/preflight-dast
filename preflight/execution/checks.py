@@ -217,6 +217,12 @@ def sensitive_keys(obj: Any, cfg: dict[str, list[str]], path: str = "") -> Itera
             yield from sensitive_keys(item, cfg, path)
 
 
+# INV-08 proves two independent causes, each its own finding: a read that gives a lower role internal or
+# personal fields it should not see (field-level authorisation in the response), and an internal route that
+# answers with no login at all (a route that should not be reachable).
+ROLE_FIELDS, INTERNAL_ROUTE = "role-fields", "internal-route"
+
+
 def inv08_no_sensitive_exposure(ctx: CheckContext, plan: CheckPlan, with_control: bool) -> CheckResult:
     cfg = yaml.safe_load(SENSITIVE_CFG.read_text(encoding="utf-8"))
     tenant = ctx.tenants()[0]
@@ -233,7 +239,8 @@ def inv08_no_sensitive_exposure(ctx: CheckContext, plan: CheckPlan, with_control
                 return ex, cand
         return None, ""
 
-    proof, control_ok, hits, found = [], None, [], []
+    proof, control_ok, hits, found = [], None, [], {ROLE_FIELDS: [], INTERNAL_ROUTE: []}
+    where: dict[str, list[str]] = {ROLE_FIELDS: [], INTERNAL_ROUTE: []}  # the route templates of each cause
     if with_control:  # normal flow: the owner reads the invoice and gets only permitted fields
         ex, _ = readable(plan.endpoint, owner)
         control_ok = bool(ex) and not list(sensitive_keys(ex.json(), cfg))
@@ -242,17 +249,22 @@ def inv08_no_sensitive_exposure(ctx: CheckContext, plan: CheckPlan, with_control
     for template in reads:  # variation 1: the same kind of read as a lower-privilege role
         ex, cand = readable(template, low)
         if ex and (keys := list(sensitive_keys(ex.json(), cfg))):
-            ex.label = f"variation: {low.role} reads {template}"
+            ex.label, ex.cause = f"variation: {low.role} reads {template}", ROLE_FIELDS
             hits.append(ex)
-            found += keys
+            found[ROLE_FIELDS] += keys
+            where[ROLE_FIELDS].append(template)
     for template in related:  # variation 2: internal/debug routes requested with no credentials
         if "{" not in template:
             ex = ctx.call("GET", template, label=f"variation: {template} without credentials")
             if ex.ok and (keys := list(sensitive_keys(ex.json(), cfg))):
+                ex.cause = INTERNAL_ROUTE
                 hits.append(ex)
-                found += keys
+                found[INTERNAL_ROUTE] += keys
+                where[INTERNAL_ROUTE].append(template)
+    causes = {c: {"fields": sorted(set(keys))[:12], "unauthenticated": c == INTERNAL_ROUTE,
+                  "endpoints": where[c]} for c, keys in found.items() if keys}
     return _res(plan, bool(hits), control_ok, hits, control=proof, data_exposure=True,
-                fields=sorted(set(found))[:12])
+                fields=sorted({k for keys in found.values() for k in keys})[:12], causes=causes)
 
 
 # -- INV-18 no mass assignment of privilege ------------------------------------------------------

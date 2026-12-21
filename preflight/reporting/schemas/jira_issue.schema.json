@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Jira create-issue payload (POST /rest/api/2/issue)",
+  "type": "object",
+  "required": ["fields"],
+  "additionalProperties": false,
+  "properties": {
+    "fields": {
+      "type": "object",
+      "required": ["project", "summary", "description", "issuetype", "priority", "labels"],
+      "properties": {
+        "project": {"type": "object", "required": ["key"], "properties": {"key": {"type": "string", "pattern": "^[A-Z][A-Z0-9]+$"}}},
+        "summary": {"type": "string", "minLength": 1, "maxLength": 255},
+        "description": {"type": "string", "minLength": 1},
+        "issuetype": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}},
+        "priority": {"type": "object", "required": ["name"], "properties": {"name": {"enum": ["Highest", "High", "Medium", "Low"]}}},
+        "labels": {"type": "array", "items": {"type": "string", "pattern": "^\\S+$"}},
+        "components": {"type": "array", "items": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}}
+      }
+    }
+  }
+}

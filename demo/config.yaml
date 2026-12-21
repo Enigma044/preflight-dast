@@ -13,6 +13,7 @@ inputs:
   gateway_routes: target/fixtures/gateway_routes.yaml        # gateway / load-balancer route config
   host_history: target/fixtures/host_history.yaml            # DNS and certificate history
   archive: target/fixtures/archive_captures.json             # public-archive capture list, exported offline
+  past_findings: target/fixtures/past_findings.yaml          # earlier findings: repeats are regressions or known
 out_dir: out
 recordings_dir: demo/recordings
 approval_wait_seconds: 120
