@@ -28,8 +28,8 @@ INVENTORY = ROOT / "target" / "service_inventory.yaml"
 ACCOUNTS = [Account(f"{t}_{r}", t, r, f"{e}@{t}.test", PASSWORD) for t in ("acme", "beta")
             for r, e in (("admin", "admin"), ("agent", "agent"), ("sub_agent", "sub"))]
 LIFECYCLE = ["GET /api/v1/search", "POST /api/v1/holds", "POST /api/v1/bookings",
-             "POST /api/v1/bookings/{booking_id}/pay", "POST /api/v1/bookings/{booking_id}/cancel",
-             "POST /api/v1/bookings/{booking_id}/refunds"]
+             "POST /api/v1/bookings/{booking_id}/pay", "POST /api/v1/bookings/{booking_id}/ticket",
+             "POST /api/v1/bookings/{booking_id}/cancel", "POST /api/v1/bookings/{booking_id}/refunds"]
 
 
 @pytest.fixture(scope="module")
@@ -64,11 +64,45 @@ def targets(g, src, kind):
 # ------------------------------------------------------------------------------- workflows
 def test_booking_lifecycle_is_mapped_in_order(graph):
     steps = sorted(graph.out("workflow:booking_lifecycle", "has_step"), key=lambda x: x[1]["order"])
-    assert [s.split(".")[-1] for s, _ in steps] == ["search", "hold", "book", "pay", "cancel", "refund"]
+    assert [s.split(".")[-1] for s, _ in steps] == ["search", "hold", "book", "pay", "ticket", "cancel",
+                                                    "refund"]
     assert [targets(graph, s, "maps_to") for s, _ in steps] == [[k] for k in LIFECYCLE]
     wf = graph.nodes["workflow:booking_lifecycle"]
-    assert wf["title"] == "Search -> Hold -> Book -> Pay -> Cancel -> Refund"
+    assert wf["title"] == "Search -> Hold -> Book -> Pay -> Ticket -> Cancel -> Refund"
     assert wf["complete"] and wf["observed"] and wf["missing_steps"] == []
+    # the prerequisites the team declared reach the graph, so the rules can use them without guessing
+    req = {s.split(".")[-1]: graph.nodes[s]["requires"] for s, _ in steps}
+    assert req["ticket"] == ["booking_lifecycle.pay"]
+    assert req["refund"] == ["booking_lifecycle.pay", "booking_lifecycle.cancel"]
+    assert req["pay"] == req["cancel"] == []
+
+
+def test_rules_turn_the_new_kinds_into_instances(evidence, graph):
+    """knowledge.yaml alone (no LLM) puts the business-logic checks on their endpoints, and the
+    prerequisites a valid_transitions check leaves out come from the team's ``requires:``, not a guess."""
+    from preflight.discovery.rules import propose_from_graph
+
+    out = propose_from_graph(graph, evidence.amap.to_dict(), [])
+    got = {c.id: c.params for c in out.accepted}
+    pay, cancel = LIFECYCLE[3].split(" ")[1], LIFECYCLE[5].split(" ")[1]
+    assert got[f"INV-06@{LIFECYCLE[4]}"] == {"related_endpoints": [pay]}
+    assert got[f"INV-06@{LIFECYCLE[6]}"] == {"related_endpoints": [cancel, pay]}
+    for inst in ("INV-18@PATCH /api/v1/users/{user_id}", f"INV-19@{LIFECYCLE[2]}",
+                 f"INV-20@{LIFECYCLE[2]}", f"INV-21@{LIFECYCLE[1]}"):
+        assert got[inst] == {}, inst
+    skipped = {(s["invariant"], s["endpoint"]): s["reason"] for s in out.skipped}
+    # pay and cancel declare no prerequisite state, so nothing is guessed for them
+    for key in (LIFECYCLE[3], LIFECYCLE[5]):
+        assert "related_endpoints" in skipped[("INV-06", key.split(" ")[1])]
+
+
+def test_a_step_cannot_require_a_later_or_unknown_step(tmp_path):
+    raw = yaml.safe_load(POLICY_PATH.read_text())
+    steps = raw["workflows"]["booking_lifecycle"]["steps"]
+    steps[3]["requires"] = ["refund"]  # pay requires a later step
+    (tmp_path / "k.yaml").write_text(yaml.safe_dump(raw))
+    with pytest.raises(KnowledgePolicyError, match="not earlier steps"):
+        load_policy(tmp_path / "k.yaml")
 
 
 def test_lifecycle_links_carry_the_values_that_flow_between_steps(graph):
@@ -107,8 +141,12 @@ def test_a_missing_step_makes_a_workflow_incomplete(evidence):
 def test_invariants_attach_to_the_right_endpoints(graph):
     assert targets(graph, "invariant:INV-01", "applies_to") == ["POST /api/v1/bookings/{booking_id}/refunds"]
     assert targets(graph, "invariant:INV-04", "applies_to") == [LIFECYCLE[2], LIFECYCLE[3]]
-    assert targets(graph, "invariant:INV-05", "applies_to") == [LIFECYCLE[5]]
-    assert set(targets(graph, "invariant:INV-07", "applies_to")) >= {LIFECYCLE[3], LIFECYCLE[4], LIFECYCLE[5]}
+    assert targets(graph, "invariant:INV-05", "applies_to") == [LIFECYCLE[6]]
+    assert set(targets(graph, "invariant:INV-07", "applies_to")) >= {LIFECYCLE[3], LIFECYCLE[5], LIFECYCLE[6]}
+    assert targets(graph, "invariant:INV-18", "applies_to") == ["PATCH /api/v1/users/{user_id}"]
+    assert targets(graph, "invariant:INV-19", "applies_to") == [LIFECYCLE[2]]
+    assert targets(graph, "invariant:INV-20", "applies_to") == [LIFECYCLE[2]]
+    assert targets(graph, "invariant:INV-21", "applies_to") == [LIFECYCLE[1]]
     assert "GET /api/v1/bookings/{booking_id}" in targets(graph, "invariant:INV-02", "applies_to")
     assert "GET /api/v1/bookings/{booking_id}" in targets(graph, "invariant:INV-08", "applies_to")
     assert "GET /api/v1/admin/tenants/{tenant_id}/users" in targets(graph, "invariant:INV-03", "applies_to")

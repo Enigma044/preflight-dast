@@ -186,7 +186,8 @@ def test_plan_json_explains_every_invariant_on_every_endpoint_once():
     skips = [{"invariant": "INV-06", "method": "GET", "endpoint": "/api/v1/bookings/{booking_id}",
               "reason": "CHK-06 cannot drive a GET request"}]
     rep = explain("v1", amap_of(*KNOWN), None, items, plans, ["INV-08"], skips)
-    assert rep["summary"] == {"endpoints": 2, "selected": 1, "skipped": 15}
+    # every catalogued invariant on each of the 2 endpoints is either selected (1) or skipped with a reason
+    assert rep["summary"] == {"endpoints": 2, "selected": 1, "skipped": 2 * len(CATALOGUE) - 1}
     for row in rep["endpoints"].values():
         named = [s["id"].split("@")[0] for s in row["selected"]] + [s["invariant"] for s in row["skipped"]]
         assert sorted(named) == sorted(CATALOGUE)
@@ -199,7 +200,26 @@ def test_plan_json_explains_every_invariant_on_every_endpoint_once():
     invoice_row = rep["endpoints"]["GET /api/v1/invoices/{invoice_id}"]
     invoice = {s["invariant"]: s["why"] for s in invoice_row["skipped"]}
     assert invoice["INV-02"] == "rejected by bob"
+    # the ownership and role-permission table: the booking read is tested across tenants, the rejected
+    # invoice instance leaves a visible gap
+    assert booking["access"]["horizontal"] == ["INV-02"] and booking["access"]["vertical"] == []
+    assert invoice_row["access"]["horizontal"] == []
     json.dumps(rep)  # plan.json must serialise
+
+
+def test_the_access_table_reads_owner_and_roles_from_the_graph():
+    g = KnowledgeGraph()
+    g.node("endpoint", "PATCH /api/v1/users/{user_id}", method="PATCH", path="/api/v1/users/{user_id}",
+           tenant_scoped=True, roles_allowed=["admin"], roles_denied=["sub_agent"])
+    inst = "INV-18@PATCH /api/v1/users/{user_id}"
+    items = {inst: {"invariant": cand(inst, "PATCH", "/api/v1/users/{user_id}").model_dump(),
+                    "status": "confirmed", "decided_by": "alice"}}
+    plans = {inst: CheckPlan(invariant_id=inst, check="mass_assignment", method="PATCH",
+                             endpoint="/api/v1/users/{user_id}")}
+    rep = explain("v1", amap_of(("PATCH", "/api/v1/users/{user_id}")), g, items, plans, [], [])
+    assert rep["endpoints"]["PATCH /api/v1/users/{user_id}"]["access"] == {
+        "owner": "tenant", "roles_allowed": ["admin"], "roles_denied": ["sub_agent"],
+        "horizontal": [], "vertical": [inst]}
 
 
 # -- tickets ---------------------------------------------------------------------------------------

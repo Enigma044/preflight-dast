@@ -216,7 +216,8 @@ class _Builder:
             wid = self.g.node("workflow", wname, title=wf.title)
             mapped: list[list[str]] = []
             for order, st in enumerate(wf.steps):
-                sid = self.g.node("step", f"{wname}.{st.name}", workflow=wname, order=order)
+                sid = self.g.node("step", f"{wname}.{st.name}", workflow=wname, order=order,
+                                  requires=[f"{wname}.{r}" for r in st.requires])
                 self.g.edge(wid, "has_step", sid, order=order)
                 hits = sorted(k for k, v in present.items()
                               if v["method"] == st.method and re.search(st.path, v["path"]))

@@ -18,6 +18,7 @@ from typing import Any
 
 from preflight.discovery.invariant_schema import CATALOGUE, CheckPlan, base_id
 
+from .checks import ROLE_RANK
 from .client import Inconclusive
 from .oracle import Account, CheckContext
 from .registry import CheckSpec, check_for
@@ -42,12 +43,29 @@ def _target_personas(ctx: CheckContext, plan: CheckPlan, session: str | None) ->
     if plan.check == "no_sensitive_exposure":
         tenant = accts[0].tenant if accts else ""
         return _names(accts, lambda a: a.tenant == tenant and a.role in ("admin", "agent"))
+    if plan.check == "mass_assignment":  # the lowest role edits itself; the top role of its tenant restores
+        ranked = sorted({a.role for a in accts}, key=lambda r: ROLE_RANK.get(r, 1))
+        low = next((a for a in accts if a.role == ranked[0]), None) if ranked else None
+        if low is None:
+            return set()
+        return {low.name} | _names(accts, lambda a: a.role == ranked[-1] and a.tenant == low.tenant)
     out = {session} if session else set()
     if plan.check == "ownership_modify":  # the variation: an agent of another agency sends the same change
         owner = next((a for a in accts if a.email == session), None)
         out |= _names(accts, lambda a: a.role == "agent" and a.email != session
                       and (owner is None or a.tenant != owner.tenant))
     return out
+
+
+def _budget(spec: CheckSpec, plan: CheckPlan, setup: int, target: int, trials: int) -> int:
+    """Reserved requests one run may send: ``setup`` reserved journey steps per replay, ``target`` (0 or 1)
+    per send to the endpoint under test. valid_transitions rebuilds the flow once for the control and once per
+    prerequisite it leaves out, and a replay that leaves a reserved step out sends one fewer."""
+    if plan.check == "valid_transitions":
+        n = max(1, len(plan.params.get("related_endpoints") or []))
+        skips = n * (max(setup - 1, 0) + target)
+        return sum((setup + target if t == 0 else 0) + skips for t in range(trials))
+    return sum(spec.replays[t] * setup + spec.target_sends[t] * target for t in range(trials))
 
 
 def plan_request(ctx: CheckContext, plan: CheckPlan, trials: int) -> dict[str, Any] | None:
@@ -78,7 +96,7 @@ def plan_request(ctx: CheckContext, plan: CheckPlan, trials: int) -> dict[str, A
         personas |= _target_personas(ctx, plan, session)
     if not endpoints:
         return None
-    budget = sum(spec.replays[t] * setup + spec.target_sends[t] * target_reserved for t in range(trials))
+    budget = _budget(spec, plan, setup, int(target_reserved), trials)
     return {"version": ctx.version, "check": f"{spec.id} {spec.kind}",
             "label": CATALOGUE.get(base_id(plan.invariant_id), ("", plan.invariant_id))[1],
             "endpoints": endpoints, "personas": sorted(personas - {""}), "budget": budget,

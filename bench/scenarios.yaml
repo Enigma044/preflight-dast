@@ -1,4 +1,5 @@
-# Public ground truth for the event scenarios planted in target code (target/bugs.py SCENARIO_BUG_IDS).
+# Public ground truth for the scenarios planted in target code after the 28 (target/bugs.py SCENARIO_BUG_IDS):
+# the event scenario S29 and the business-logic examples from the brief, S30-S33.
 # Same schema as the private seeds/seeds.yaml. These count for precision and are reported on their own;
 # recall stays measured on the private seeds only.
 seeds:
@@ -8,3 +9,27 @@ seeds:
     method: GET
     endpoint: /api/v1/bookings/{bid}/documents
     kinds: [tenant_isolation_read]
+  - id: S30
+    class: business_logic
+    title: The same coupon applied twice to one booking, so the discount stacks
+    method: POST
+    endpoint: /api/v1/bookings/{bid}/coupon
+    kinds: [single_use_discount]
+  - id: S31
+    class: business_logic
+    title: A rebooked payment is credited to the new booking and stays refundable on the old one
+    method: POST
+    endpoint: /api/v1/bookings/{bid}/rebook
+    kinds: [rebook_consistency]
+  - id: S32
+    class: business_logic
+    title: A wallet payout beyond the balance pays the credit line out as cash
+    method: POST
+    endpoint: /api/v1/wallet/payouts
+    kinds: [balance_floor]
+  - id: S33
+    class: business_logic
+    title: Two identical refunds sent at the same moment are both paid (race between check and write)
+    method: POST
+    endpoint: /api/v1/bookings/{bid}/refunds
+    kinds: [concurrent_refund]

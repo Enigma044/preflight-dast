@@ -237,6 +237,19 @@ def _record_journeys() -> dict:
                               "new_password": password + "x"},
                         recorded={"token": "<redacted>", "new_password": "<redacted>"})
         assert done.status_code == 200
+
+        # discounts, rebooking and payouts (appended, so the steps above keep their positions)
+        agent = login("agent@acme.test")
+        hold = rec.call("POST", "/api/v1/holds", agent, json={"offer_id": 3, "nights": 1, "pax": 1}).json()
+        b3 = rec.call("POST", "/api/v1/bookings", agent,
+                      json={"hold_id": hold["hold_id"], "customer_id": "C1"}).json()
+        priced = rec.call("POST", f"/api/v1/bookings/{b3['id']}/coupon", agent, json={"code": "WELCOME10"})
+        rec.call("POST", f"/api/v1/bookings/{b3['id']}/pay", agent,
+                 json={"amount": priced.json()["total_amount"]})
+        assert rec.call("POST", f"/api/v1/bookings/{b3['id']}/rebook", agent).status_code == 200
+        admin = login("admin@acme.test")
+        assert rec.call("POST", "/api/v1/wallet/payouts", admin, json={"amount": 1000.0}).status_code == 200
+        rec.call("POST", "/api/v1/auth/logout", admin)
         entries = rec.entries
     return {"log": {"version": "1.2", "creator": {"name": "synthetic-recorder", "version": "1"},
                     "entries": entries}}

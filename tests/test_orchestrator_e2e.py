@@ -26,6 +26,16 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 INV02_INVOICES = "INV-02@GET /api/v1/invoices/{invoice_id}"
+# every ticket the vulnerable v1.0.0 build must produce. The rule-based instances come from knowledge.yaml
+# with no LLM: S02 (invoice read), S03 (role), S05/S06 (client price/markup), S07 (pax), S10 (ticket),
+# S30 (coupon), S31 (rebook), S32 (payout).
+FIRST_DEPLOY = sorted(["INV-01", "INV-02", INV02_INVOICES, "INV-03", "INV-05", "INV-06", "INV-08",
+                       "INV-06@POST /api/v1/bookings/{booking_id}/ticket",
+                       "INV-18@PATCH /api/v1/users/{user_id}", "INV-19@POST /api/v1/bookings",
+                       "INV-20@POST /api/v1/bookings", "INV-21@POST /api/v1/holds",
+                       "INV-22@POST /api/v1/bookings/{booking_id}/coupon",
+                       "INV-23@POST /api/v1/bookings/{booking_id}/rebook",
+                       "INV-24@POST /api/v1/wallet/payouts"])
 
 
 @pytest.fixture
@@ -119,8 +129,7 @@ def test_full_loop_deploy_to_auto_close(rig):
 
     tickets = orch.tickets.all()
     # INV-02 also runs on the invoice read because a knowledge.yaml rule matches it (S02)
-    assert sorted(t["invariant_id"] for t in tickets) == ["INV-01", "INV-02", INV02_INVOICES, "INV-03",
-                                                          "INV-05", "INV-08"]
+    assert sorted(t["invariant_id"] for t in tickets) == FIRST_DEPLOY
     assert all(t["status"] == "Resolved" for t in tickets)
     for t in tickets:
         assert t["owner"]["team"] and t["curl"] and t["suggested_fix"] and t["impact"]
@@ -222,8 +231,7 @@ def test_a_named_person_releases_the_kill_switch_and_the_run_carries_on(rig):
     stop_after(orch, 1)
     assert orch.run() == "stopped"
     assert seen == ["PAUSED_SAFETY"]  # it waited for the person
-    assert sorted(t["invariant_id"] for t in orch.tickets.all()) == [
-        "INV-01", "INV-02", INV02_INVOICES, "INV-03", "INV-05", "INV-08"]  # the deploy was finished
+    assert sorted(t["invariant_id"] for t in orch.tickets.all()) == FIRST_DEPLOY  # the deploy was finished
     msgs = [e["msg"] for e in orch.rs.data["events"]]
     assert any("kill switch released; resuming" in m for m in msgs)
     actions = [json.loads(x)["data"].get("action") for x in orch.gw.audit.path.read_text().splitlines()]
@@ -261,8 +269,9 @@ def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
     orch, deploy, human, stop = rig
     feature = ["booking_documents"]
     later = [("v1.1.0", "fixed", [], []),
-             ("v1.2.0", "vulnerable", bugs.BUG_IDS, feature),  # only S29 is live
-             ("v1.3.0", "vulnerable", [b for b in bugs.BUG_IDS if b != "S08"] + ["S29"], feature)]
+             ("v1.2.0", "vulnerable", bugs.BUG_IDS + bugs.LOGIC_BUG_IDS, feature),  # only S29 is live
+             ("v1.3.0", "vulnerable",
+              [b for b in bugs.BUG_IDS if b != "S08"] + ["S29"] + bugs.LOGIC_BUG_IDS, feature)]
     status, watching = {}, []
 
     def driver():
@@ -284,7 +293,7 @@ def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
     assert orch.run() == "stopped"
     assert watching == ["MONITORING"]  # still monitoring after the last deploy
 
-    first = ["INV-01", "INV-02", INV02_INVOICES, "INV-03", "INV-05", "INV-08"]
+    first = FIRST_DEPLOY
     assert sorted(status["v1.0.0"]) == first and set(status["v1.0.0"].values()) == {"Open"}
     assert set(status["v1.1.0"].values()) == {"Resolved"}  # auto-closed by the fix
     assert status["v1.2.0"][DOCS] == "Open"  # the new endpoint was caught on the deploy that added it
@@ -304,8 +313,11 @@ def test_four_deploys_new_endpoint_fix_and_regression_in_one_run(rig):
     # only the new endpoint's proposal needed a person after the first deploy
     book = [json.loads(x)["data"] for x in orch.gw.audit.path.read_text().splitlines()
             if json.loads(x)["event"] == "rulebook"]
-    assert [b["new"] for b in book] == [len(first) + 12, 0, 1, 0]
-    assert [b["carried"] for b in book[1:]] == [len(first) + 12, len(first) + 12, len(first) + 13]
+    # v1.0.0: 8 from the recorded LLM fixture + 21 knowledge.yaml instances. Issue 6 added 11 of them:
+    # INV-18..25 (8), INV-06 on ticket, and INV-07 (another agency) on the new coupon and rebook routes.
+    proposed = 29
+    assert [b["new"] for b in book] == [proposed, 0, 1, 0]
+    assert [b["carried"] for b in book[1:]] == [proposed, proposed, proposed + 1]
     docs_ticket = next(t for t in orch.tickets.all() if t["invariant_id"] == DOCS)
     assert docs_ticket["opened_on_version"] == "v1.2.0"
     m = orch.rs.data["milestones"]["v1.2.0"]
@@ -333,7 +345,7 @@ def test_a_restart_carries_on_without_redoing_or_reasking(rig):
     stop_after(orch, 1)
     assert orch.run() == "stopped"
     before = {t["id"]: len(t["history"]) for t in orch.tickets.all()}
-    assert len(before) == 6 and len(_audit(orch, "rulebook")) == 1
+    assert len(before) == len(FIRST_DEPLOY) and len(_audit(orch, "rulebook")) == 1
 
     again = _restarted(orch)
     assert again.cycles == 1 and again.processed == orch.processed and again.checks == orch.checks
@@ -374,7 +386,7 @@ def test_a_deploy_interrupted_by_a_crash_is_redone_after_the_restart(rig, monkey
         orch.run()
     assert not orch.checkpoint.exists() and orch.events.stats() == {"duplicates": 0, "processing": 1}
     first = {t["id"] for t in orch.tickets.all()}
-    assert len(first) == 6
+    assert len(first) == len(FIRST_DEPLOY)
 
     again = _restarted(orch)
     assert again.processed is None and again.cycles == 0
