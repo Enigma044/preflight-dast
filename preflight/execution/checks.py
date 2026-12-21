@@ -469,8 +469,9 @@ def inv25_concurrent_refund(ctx: CheckContext, plan: CheckPlan, with_control: bo
     req = ctx.flow.request_for(ctx.flow.prepare(idx, purpose=plan.invariant_id), idx)
     # The gateway's rate limit spaces requests 1/rps apart once its burst is spent (0.17 s at 6/s), which is
     # wider than a race window. Wait until it has a token for each copy, so both leave together and both
-    # are still counted against the limit.
-    rps = float(getattr(getattr(ctx.client.gw, "limits", None), "rps", 0) or 0)
+    # are still counted against the limit. The rate adapts to the target's health, so take today's.
+    rate = getattr(ctx.client.gw, "rate", None)
+    rps = float(rate() if callable(rate) else getattr(getattr(ctx.client.gw, "limits", None), "rps", 0) or 0)
     if rps > 0:
         time.sleep(min(RACE_COPIES / rps + 0.1, 5.0))
     gate = threading.Barrier(RACE_COPIES)

@@ -156,7 +156,9 @@ def test_s33_is_a_race_only_where_planted(client):
 
 def test_the_race_window_is_shorter_than_the_gap_the_rate_limit_leaves():
     """Copies sent without waiting for the rate limiter leave 1/rps apart. The window must be shorter, or the
-    race would be found even without that wait and the test at the real rate limit could not catch it."""
+    race would be found even without that wait and the test at the real rate limit could not catch it. That
+    test pins the gateway at the shipped start rate (the adaptive rate may climb above 1/window; the race
+    check releases its copies together on purpose, which a separate test checks at the adaptive maximum)."""
     limits = yaml.safe_load((Path(__file__).parents[1] / "preflight/safety/limits.yaml").read_text())
     rps = limits["rate_limit"]["requests_per_second"]
     assert 0.05 < RACE_WINDOW_S < 1 / rps

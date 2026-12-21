@@ -1,6 +1,10 @@
 # Rate limiting, health backoff and request caps. Integrity-checked like scope.yaml.
 rate_limit:
-  requests_per_second: 6  # at most 6: the refund race test needs 1/rps above the target's 0.15 s race window
+  requests_per_second: 6        # the start rate
+  # The rate adapts (additive increase, multiplicative decrease): +1 request a second each time a whole health
+  # window of responses was healthy, up to this; halved at once when the health monitor trips (p90 latency or
+  # 5xx rate below). Every change is audited (rate_change). At most ceiling.py's rps bound.
+  max_requests_per_second: 20
   burst: 10
   max_wait_seconds: 30      # longer waits are refused, not queued
 health:

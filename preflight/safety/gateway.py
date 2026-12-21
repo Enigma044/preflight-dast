@@ -410,6 +410,7 @@ class Gateway:
             cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
         )
         self.audit.append("gateway_start", policy_sha256=self._integrity.hashes,
+                          rate={"start_rps": self.limits.rps, "max_rps": self.limits.max_rps},
                           scope={"hosts": sorted(self.scope.hosts),
                                  "ports": sorted(self.scope.ports),
                                  "llm_hosts": sorted(self.scope.llm.hosts)})
@@ -434,6 +435,10 @@ class Gateway:
             raise PolicyError("reserved_actions.yaml: approval_ttl_seconds must be above 0 and at most "
                               f"{ceiling.LIMITS_MAX['approval_ttl_s']}")
         return Limits.from_raw(raw["llm"], "limits.yaml: llm") if raw.get("llm") else self.limits
+
+    def rate(self, channel: str = "target") -> float:
+        """Requests a second the channel allows right now (the adaptive rate; see ``limits.AdaptiveRate``)."""
+        return self._channels[channel].rate.current
 
     def close(self) -> None:
         self._client.close()
@@ -927,5 +932,8 @@ class Gateway:
             resp.close()
 
     def _note_health(self, ch: Channel, elapsed_ms: float, error: bool, ctx: dict) -> None:
-        if tripped := ch.health.record(elapsed_ms, error):
+        verdict, tripped = ch.health.judge(elapsed_ms, error)
+        if tripped:
             self.audit.append("backoff", **tripped, id=ctx["id"], channel=ctx["channel"])
+        if change := ch.rate.update(verdict):
+            self.audit.append("rate_change", **change, id=ctx["id"], channel=ctx["channel"])
