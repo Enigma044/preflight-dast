@@ -401,6 +401,7 @@ class Gateway:
         self._keys: OrderedDict[str, _Attempt] = OrderedDict()  # oldest first
         self._answered: deque[_Attempt] = deque()  # attempts whose response is kept, oldest first
         self._keys_lock = threading.Lock()
+        self._together = threading.local()  # this thread's release gate (see released_together)
         self._ids = itertools.count(1)
         self.stats = {"sent": 0, "refused": 0, "held": 0}
         self._client = httpx.Client(
@@ -523,6 +524,35 @@ class Gateway:
     def _refuse(self, ctx: dict, exc: Exception) -> None:
         self.stats["refused"] += 1
         self.audit.append("refused", reason=type(exc).__name__, detail=str(exc), **ctx)
+
+    @contextlib.contextmanager
+    def released_together(self, gate: threading.Barrier, wait_s: float = 5.0) -> Iterator[None]:
+        """Requests this thread sends inside the block wait at the wire until every party of ``gate`` has
+        passed every check (scope, approvals, budget, rate limit, audit), then leave at the same moment.
+
+        For a race check: two copies must reach the target together, and the gateway's own bookkeeping
+        (audit writes forced to disk, one at a time) would otherwise space them apart by however slow the
+        disk is. Nothing is skipped: each copy is checked and recorded before it waits, the kill switch is
+        checked again after the wait, and a copy whose partner never arrives is not sent at all."""
+        self._together.gate, self._together.wait_s = gate, wait_s
+        try:
+            yield
+        finally:
+            self._together.gate = None
+
+    def _release_together(self, ctx: dict, attempt: _Attempt) -> None:
+        gate = getattr(self._together, "gate", None)
+        if gate is None:
+            return
+        try:
+            gate.wait(timeout=self._together.wait_s)
+        except threading.BrokenBarrierError:
+            attempt.maybe_delivered = False
+            self.audit.append("response", id=ctx["id"], error="NotSent",
+                              detail="a copy meant to leave together did not get through; this one is "
+                                     "not sent")
+            raise TransportError("the copies meant to leave together did not all get through") from None
+        self._guard_kill(ctx)  # the kill switch may have been pressed while this copy waited
 
     def _guard_kill(self, ctx: dict) -> None:
         if self.killswitch.is_engaged():
@@ -878,6 +908,7 @@ class Gateway:
             body=redact_text(body.decode("utf-8", errors="replace"),
                              300 if ctx["channel"] == "llm" else 1000) if body else "", **ctx,
         )
+        self._release_together(ctx, attempt)
         self.stats["sent"] += 1
         start = self._clock()
         attempt.maybe_delivered = True

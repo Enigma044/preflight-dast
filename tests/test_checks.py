@@ -286,6 +286,25 @@ def _together(gw):
             if e["event"] == "request" and "sent together" in e["data"].get("purpose", "")]
 
 
+def test_the_race_is_found_even_when_audit_writes_are_slow(plan_approved, monkeypatch):
+    """Each copy's audit entries are forced to disk one at a time. On a slow disk (a CI runner) the second
+    copy used to leave long after the first, past the race window, and the race was missed. The gateway now
+    checks and records both copies, then releases them onto the wire together."""
+    base, ctx, race, gw = plan_approved
+    deploy(base, "vulnerable", patched=["S09"])
+    real, disk = gw.audit.append, threading.Lock()
+
+    def slow_disk(event, **data):
+        if "sent together" in str(data.get("purpose", "")):
+            with disk:  # one write at a time, 0.2 s each: wider than the 0.15 s window
+                time.sleep(0.2)
+        return real(event, **data)
+
+    monkeypatch.setattr(gw.audit, "append", slow_disk)
+    v = verify(ctx, race)
+    assert v.status == "confirmed", v.reason
+
+
 def test_the_race_is_found_when_only_the_race_is_planted(plan_approved):
     base, ctx, race, gw = plan_approved
     deploy(base, "vulnerable", patched=["S09"])  # one-after-the-other repeats are refused; the race is live

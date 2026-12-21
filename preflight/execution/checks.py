@@ -482,18 +482,25 @@ def inv25_concurrent_refund(ctx: CheckContext, plan: CheckPlan, with_control: bo
     # The gateway's rate limit spaces requests 1/rps apart once its burst is spent (0.17 s at 6/s), which is
     # wider than a race window. Wait until it has a token for each copy, so both leave together and both
     # are still counted against the limit. The rate adapts to the target's health, so take today's.
+    limits = getattr(ctx.client.gw, "limits", None)
+    if int(getattr(limits, "max_concurrency", RACE_COPIES)) < RACE_COPIES:  # never in flight together
+        raise Inconclusive(f"the gateway allows fewer than {RACE_COPIES} requests in flight at once")
     rate = getattr(ctx.client.gw, "rate", None)
-    rps = float(rate() if callable(rate) else getattr(getattr(ctx.client.gw, "limits", None), "rps", 0) or 0)
+    rps = float(rate() if callable(rate) else getattr(limits, "rps", 0) or 0)
     if rps > 0:
         time.sleep(min(RACE_COPIES / rps + 0.1, 5.0))
-    gate = threading.Barrier(RACE_COPIES)
+    gate, wire = threading.Barrier(RACE_COPIES), threading.Barrier(RACE_COPIES)
     results: list[Exchange | BaseException | None] = [None] * RACE_COPIES
 
     def send(i: int) -> None:
         try:
             gate.wait(timeout=10)
-            results[i] = ctx.send(req, f"variation: identical refund {i + 1} of {RACE_COPIES}, sent together")
+            # the gateway checks and records each copy, then releases them onto the wire together
+            with ctx.client.gw.released_together(wire):
+                results[i] = ctx.send(req, f"variation: identical refund {i + 1} of {RACE_COPIES}, "
+                                           "sent together")
         except BaseException as exc:  # handed back to the check's own thread below
+            wire.abort()  # a copy that failed before the wire must not keep the other one waiting
             results[i] = exc
 
     workers = [threading.Thread(target=send, args=(i,), daemon=True) for i in range(RACE_COPIES)]
